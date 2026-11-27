@@ -102,14 +102,15 @@ namespace ams::status {
             if (!Exists(NotifyDir, fs::DirectoryEntryType_Directory)) return;
             char combo[64];
             MenuCombo(combo, sizeof combo);
-            // Ultrahand cuts a toast at ~140 characters (font 18): keep it to
-            // the link and the overlay combo; the scheme can be typed.
+            // Ultrahand shows four lines of a toast (font 18) and cuts the
+            // fourth at its width: keep it to the link and the overlay combo
+            // (the scheme can be typed), and the last line short.
             const char *shown = std::strncmp(url, "https://", 8) == 0 ? url + 8 : url;
             static char json[512];
             const int m = util::SNPrintf(json, sizeof json,
                                          "{\n"
                                          "    \"title\": \"Tailscale: log in needed\",\n"
-                                         "    \"text\": \"Open %s or %s > Tailscale for a QR code. Unwanted? Turn off tailscale-nx in Sysmodules.\",\n"
+                                         "    \"text\": \"Open %s or %s > Tailscale for a QR code. Unwanted? Turn it off in Sysmodules.\",\n"
                                          "    \"font_size\": 18,\n"
                                          "    \"duration\": 0,\n"  // 0: stays until dismissed
                                          "    \"priority\": 20\n"
