@@ -87,6 +87,50 @@ static int tcp_nonblocking(void) {
     return 1;
 }
 
+// Apps that check a non-blocking connect without poll (Akira asks SO_ERROR and
+// getpeername in a loop): while the handshake is out, SO_ERROR is 0 and
+// getpeername fails with ENOTCONN, as on Linux.
+static int tcp_connect_pending(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "socket");
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&peer, sizeof peer);
+    CHECK(rc == 0 || errno == EINPROGRESS, "connect returns EINPROGRESS");
+    int err = -1;
+    socklen_t el = sizeof err;
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0, "SO_ERROR == 0 while pending");
+    struct sockaddr_in them;
+    socklen_t tl = sizeof them;
+    errno = 0;
+    rc = getpeername(fd, (struct sockaddr *)&them, &tl);
+    CHECK(rc < 0 ? errno == ENOTCONN : (wait_fd(fd, POLLOUT, 0) & POLLOUT) != 0,
+          "getpeername while pending: ENOTCONN");
+    CHECK(wait_fd(fd, POLLOUT, 10000) & POLLOUT, "poll POLLOUT");
+    tl = sizeof them;
+    CHECK(getpeername(fd, (struct sockaddr *)&them, &tl) == 0 && them.sin_addr.s_addr == peer.sin_addr.s_addr,
+          "getpeername once connected");
+    close(fd);
+
+    // Refused: reported once through SO_ERROR, then cleared.
+    struct sockaddr_in closed = peer;
+    closed.sin_port = htons(1);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "socket");
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    rc = connect(fd, (struct sockaddr *)&closed, sizeof closed);
+    CHECK(rc < 0 && errno == EINPROGRESS, "connect to a closed port returns EINPROGRESS");
+    CHECK(wait_fd(fd, POLLOUT, 10000) & (POLLERR | POLLHUP), "poll reports the refusal");
+    tl = sizeof them;
+    errno = 0;
+    CHECK(getpeername(fd, (struct sockaddr *)&them, &tl) < 0 && errno == ENOTCONN, "getpeername after refusal");
+    el = sizeof err;
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == ECONNREFUSED, "SO_ERROR == ECONNREFUSED");
+    el = sizeof err;
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0, "SO_ERROR cleared after reading");
+    close(fd);
+    return 1;
+}
+
 // Sends `msg` until an echo arrives (UDP may drop the first while paths form).
 static int udp_roundtrip(int fd, int connected, const char *msg) {
     char buf[64];
@@ -309,6 +353,7 @@ int main(int argc, char **argv) {
 
     report("tcp blocking + addresses", tcp_blocking());
     report("tcp non-blocking + poll", tcp_nonblocking());
+    report("tcp connect pending: SO_ERROR and getpeername", tcp_connect_pending());
     report("tcp select + read/write", tcp_select());
     report("dual listener: poll sees real connections", dual_listener_real_side());
     report("tailnet listener on an ephemeral port", tailnet_ephemeral_listener());

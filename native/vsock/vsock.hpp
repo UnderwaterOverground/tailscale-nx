@@ -142,6 +142,11 @@ private:
     Result EngineErr(int32_t code);
     // Ensures the socket has an engine UDP socket on its port.
     bool EnsureUdp(int fd, VFd &v);
+    // Where a non-blocking virtual connect stands. Marks the socket connected
+    // once the engine has finished the handshake; a refusal is left for
+    // SO_ERROR to report and clear.
+    enum class ConnectState { Done, Pending, Refused };
+    ConnectState CheckConnect(int fd, VFd &v);
     // Waits for virtual readiness bits (TSNX_READABLE/WRITABLE/HUP) on id.
     bool WaitEngine(int32_t id, uint32_t mask, int timeout_ms);
     // rt_.WaitFor in slices, stopping early if the caller is no longer alive.
