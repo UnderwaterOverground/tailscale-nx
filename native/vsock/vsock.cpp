@@ -15,6 +15,9 @@ namespace {
 
 // TCP connect timeout when the caller set none (like a typical kernel).
 constexpr int kConnectTimeoutMs = 75000;
+// HandOff: how long it waits for a tunnel connect still under way, and for
+// the placeholder's loopback connect.
+constexpr int kHandOffConnectMs = 10000;
 // Slice for polls that mix real and virtual sockets.
 constexpr int kMixedPollSliceMs = 5;
 
@@ -643,6 +646,36 @@ Result VSock::GetPeerName(int fd, sockaddr *addr, socklen_t *len) {
     if (rt_.With([&](TsnxEngine *e) { return tsnx_net_peer_addr(e, v.tcp, &a); }) != 0) return Fail(Err::NotConn);
     FromAddr(a, addr, len);
     return Result::Ok(0);
+}
+
+int32_t VSock::HandOff(int fd, const sockaddr_in &bridge, uint16_t *local_port) {
+    VFd v;
+    if (!Get(fd, &v) || !v.tcp || v.type != SOCK_STREAM || v.domain != AF_INET) return 0;
+    // A connect still under way: the receiver expects a connected socket.
+    if (v.connecting && CheckConnect(fd, v) == ConnectState::Pending) {
+        WaitEngine(v.tcp, TSNX_WRITABLE | TSNX_HUP, kHandOffConnectMs);
+        if (CheckConnect(fd, v) != ConnectState::Done) return 0;
+    }
+    if (!v.connected_virtual) return 0;
+
+    // The placeholder keeps the app's blocking mode; a loopback connect
+    // completes at once either way, but a non-blocking one reports that
+    // only through poll.
+    Result r = real_.Connect(fd, reinterpret_cast<const sockaddr *>(&bridge), sizeof bridge);
+    if (r.ret < 0 && r.err == real_.Errno(Err::InProgress)) {
+        pollfd p{fd, POLLOUT, 0};
+        r = real_.Poll(&p, 1, kHandOffConnectMs);
+        r = (r.ret == 1 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLHUP))) ? Result::Ok(0) : Result{-1, 0};
+    }
+    if (r.ret < 0) return 0;
+    sockaddr_in self{};
+    socklen_t self_len = sizeof self;
+    if (real_.GetSockName(fd, reinterpret_cast<sockaddr *>(&self), &self_len).ret < 0) return 0;
+    *local_port = ntohs(self.sin_port);
+
+    std::lock_guard<std::mutex> lock(mu_);
+    fds_.erase(fd);
+    return v.tcp;
 }
 
 VSock::ConnectState VSock::CheckConnect(int fd, VFd &v) {

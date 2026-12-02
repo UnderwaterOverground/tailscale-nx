@@ -20,6 +20,7 @@
 #include <new>
 #include <vector>
 
+#include "bridge.hpp"
 #include "bsd_mitm.hpp"
 #include "log.hpp"
 #include "runtime.hpp"
@@ -67,6 +68,29 @@ namespace ams::bsd_mitm {
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::bsd_mitm, IBsdMitm, TSNX_BSD_MITM_INTERFACE_INFO, 0x7473626D)
 
+// The console's ssl service (libnx ssl.c), for TLS on a tunnel connection.
+// Not ssl:s, which homebrew uses only when it asks for it (libnx
+// SslServiceType_System) and which system services open: every new session
+// there would wait on our query answer while our threads sit in blocking
+// TLS calls. Only the calls that reach the socket hand-off are ours; every other
+// command (and the objects' other commands) goes to the real service as it
+// came. Objects are domain objects with the real ones' ids (libnx makes the
+// session a domain), as fs.mitm does it.
+#define TSNX_SSL_CONNECTION_MITM_INFO(C, H)                                                                     \
+    AMS_SF_METHOD_INFO(C, H, 0, Result, SetSocketDescriptor, (sf::Out<s32> out_fd, s32 fd), (out_fd, fd))
+
+AMS_SF_DEFINE_MITM_INTERFACE(ams::bsd_mitm, ISslConnectionMitm, TSNX_SSL_CONNECTION_MITM_INFO, 0x7767736C)
+
+#define TSNX_SSL_CONTEXT_MITM_INFO(C, H)                                                                     \
+    AMS_SF_METHOD_INFO(C, H, 2, Result, CreateConnection, (sf::Out<sf::SharedPointer<::ams::bsd_mitm::ISslConnectionMitm>> out), (out))
+
+AMS_SF_DEFINE_MITM_INTERFACE(ams::bsd_mitm, ISslContextMitm, TSNX_SSL_CONTEXT_MITM_INFO, 0x77677363)
+
+#define TSNX_SSL_MITM_INFO(C, H)                                                                                                                                                   \
+    AMS_SF_METHOD_INFO(C, H, 0, Result, CreateContext, (sf::Out<sf::SharedPointer<::ams::bsd_mitm::ISslContextMitm>> out, u32 version, const sf::ClientProcessId &client_pid), (out, version, client_pid))
+
+AMS_SF_DEFINE_MITM_INTERFACE(ams::bsd_mitm, ISslMitm, TSNX_SSL_MITM_INFO, 0x7767736D)
+
 namespace ams::bsd_mitm {
 
     namespace {
@@ -78,6 +102,7 @@ namespace ams::bsd_mitm {
         constinit bool g_installed = false;
         constinit bool g_sys_ftpd = false;
         constinit bool g_installed_s = false;
+        constinit bool g_installed_ssl = false;
         constexpr sm::ServiceName BsdUName = sm::ServiceName::Encode("bsd:u");
         constexpr sm::ServiceName BsdSName = sm::ServiceName::Encode("bsd:s");
         constexpr u64 SysFtpdProgramId = 0x420000000000000E;
@@ -144,6 +169,14 @@ namespace ams::bsd_mitm {
                 if (g_app_check_waiting.exchange(false)) return false;  // the thread logs the late answer
             }
             return g_app_pid.load() == c.process_id.value;
+        }
+
+        // Homebrew, forwarders and mitm_titles (not sys-ftpd), for bsd:u and ssl.
+        bool IsServedHomebrew(const sm::MitmProcessInfo &c) {
+            if (g_scope != Scope::Homebrew) return false;
+            if (c.override_status.IsHbl() || IsListedTitle(c.program_id.value)) return true;
+            // Asking pm can take a moment, so only for possible forwarders.
+            return !IsNintendoId(c.program_id.value) && c.program_id.value != SysFtpdProgramId && IsRunningApplication(c);
         }
 
         void StartAppCheck(s32 priority) {
@@ -433,31 +466,56 @@ namespace ams::bsd_mitm {
         // ---- per-client state ----------------------------------------------
 
         struct ClientState {
+            u64 pid = 0;
+            std::shared_ptr<::Service> forward;  // the client's session (for the bridge's clone)
             std::unique_ptr<HorizonBackend> backend;
             std::unique_ptr<::tsnx::VSock> vsock;
+            // Made on the first hand-off to the ssl service (see SslBridge):
+            // its own clone of the session, so the pump never waits behind
+            // the client's calls. Destroyed before vsock (declared after).
+            os::SdkMutex bridge_mutex;
+            std::unique_ptr<HorizonBackend> bridge_backend;
+            std::unique_ptr<::tsnx::Bridge> bridge;
 
             ~ClientState() {
+                bridge.reset();
                 if (vsock) vsock->CloseAll();
             }
         };
+
+        // Every client's state, for the ssl MITM (which finds a socket by
+        // the client's process) and the bridge pump.
+        constinit os::SdkMutex g_clients_mutex;
+        constinit std::vector<std::weak_ptr<ClientState>> *g_clients = nullptr;
+
+        void AddClient(const std::shared_ptr<ClientState> &st) {
+            std::scoped_lock lk(g_clients_mutex);
+            if (!g_clients) g_clients = new (std::nothrow) std::vector<std::weak_ptr<ClientState>>();
+            if (!g_clients) return;
+            std::erase_if(*g_clients, [](const std::weak_ptr<ClientState> &w) { return w.expired(); });
+            g_clients->push_back(st);
+        }
 
     }
 
     class BsdMitmService : public sf::MitmServiceImplBase {
         private:
             // Null if we couldn't set up (then every call is forwarded).
-            std::unique_ptr<ClientState> m_state;
+            std::shared_ptr<ClientState> m_state;
 
         public:
             BsdMitmService(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : MitmServiceImplBase(std::move(s), c) {
                 g_live_sessions++;
                 if (m_client_info.program_id.value == SysFtpdProgramId) g_live_sys_ftpd_sessions++;
-                auto st = std::make_unique<ClientState>();
+                auto st = std::make_shared<ClientState>();
+                st->pid = m_client_info.process_id.value;
+                st->forward = m_forward_service;
                 st->backend = std::make_unique<HorizonBackend>(m_forward_service);
                 st->vsock = std::make_unique<::tsnx::VSock>(*st->backend, *g_runtime);
                 const u64 pid = m_client_info.process_id.value;
                 st->vsock->SetAliveCheck([pid] { return ProcessAlive(pid); });
                 st->vsock->SetEagerDualUdp(false);
+                AddClient(st);
                 m_state = std::move(st);
                 Log("bsd mitm: session from program %016lx (pid %lu)", m_client_info.program_id.value, pid);
             }
@@ -472,10 +530,7 @@ namespace ams::bsd_mitm {
             static bool ShouldMitm(const sm::MitmProcessInfo &c) {
                 // sys-ftpd builds whose libnx prefers bsd:u come through here.
                 if (g_sys_ftpd && c.program_id.value == SysFtpdProgramId) return AnswerQuery(true);
-                if (g_scope != Scope::Homebrew) return AnswerQuery(false);
-                if (c.override_status.IsHbl() || IsListedTitle(c.program_id.value)) return AnswerQuery(true);
-                // Asking pm can take a moment, so only for possible forwarders.
-                return AnswerQuery(!IsNintendoId(c.program_id.value) && c.program_id.value != SysFtpdProgramId && IsRunningApplication(c));
+                return AnswerQuery(IsServedHomebrew(c));
             }
 
         private:
@@ -810,6 +865,211 @@ namespace ams::bsd_mitm {
 
     namespace {
 
+        // ---- TLS on tunnel connections: the bridge pump --------------------
+        //
+        // One thread moves the bytes of every bridged connection (see
+        // native/vsock/bridge.hpp), started on the first hand-off. It sleeps
+        // on the engine (woken by tunnel data) for at most PumpMaxIdleMs, so
+        // the client's side is looked at least that often; the interval
+        // starts at 1 ms after any activity and doubles while idle.
+        constexpr size_t PumpStackSize = 0x5000;  // engine sends, as on the MITM threads
+        constexpr int PumpMaxIdleMs = 50;
+        constinit os::SdkMutex g_pump_mutex;
+        constinit bool g_pump_started = false;
+        constinit os::ThreadType g_pump_thread;
+        constinit os::EventType g_pump_wake;
+        constinit std::atomic<bool> g_pump_kick = false;
+        constinit std::atomic<u32> g_ssl_logged = 0;
+        constexpr u32 SslMaxLogged = 32;
+
+        std::vector<std::shared_ptr<ClientState>> BridgedClients() {
+            std::vector<std::shared_ptr<ClientState>> out;
+            std::scoped_lock lk(g_clients_mutex);
+            if (!g_clients) return out;
+            for (const auto &w : *g_clients) {
+                auto st = w.lock();
+                if (!st) continue;
+                std::scoped_lock blk(st->bridge_mutex);
+                if (st->bridge && st->bridge->Count() > 0) out.push_back(std::move(st));
+            }
+            return out;
+        }
+
+        void PumpThread(void *) {
+            std::vector<std::pair<int32_t, uint32_t>> waits;
+            int idle_ms = 1;
+            while (true) {
+                auto clients = BridgedClients();
+                if (clients.empty()) {
+                    os::WaitEvent(std::addressof(g_pump_wake));
+                    idle_ms = 1;
+                    continue;
+                }
+                if (g_pump_kick.exchange(false)) idle_ms = 1;  // a new connection: its first bytes are due
+                bool moved = false;
+                for (auto &st : clients) moved |= st->bridge->Pump();
+                if (moved) {
+                    idle_ms = 1;
+                    continue;
+                }
+                waits.clear();
+                for (auto &st : clients) st->bridge->Waits(std::addressof(waits));
+                clients.clear();  // don't keep a client's state alive while waiting
+                const auto deadline = ::tsnx::Runtime::Clock::now() + std::chrono::milliseconds(idle_ms);
+                g_runtime->WaitFor([&](TsnxEngine *e) {
+                    if (g_pump_kick.load()) return true;
+                    for (const auto &[id, mask] : waits) {
+                        if (tsnx_net_readiness(e, id) & mask) return true;
+                    }
+                    return false;
+                }, std::addressof(deadline));
+                idle_ms = std::min(idle_ms * 2, PumpMaxIdleMs);
+            }
+        }
+
+        bool StartPump() {
+            std::scoped_lock lk(g_pump_mutex);
+            if (g_pump_started) return true;
+            void *stack = std::aligned_alloc(os::ThreadStackAlignment, PumpStackSize);
+            if (!stack) return false;
+            stack_watch::Paint(stack, PumpStackSize);
+            os::InitializeEvent(std::addressof(g_pump_wake), false, os::EventClearMode_AutoClear);
+            const s32 priority = os::GetThreadCurrentPriority(os::GetCurrentThread());
+            if (R_FAILED(os::CreateThread(std::addressof(g_pump_thread), PumpThread, nullptr, stack, PumpStackSize, priority))) {
+                os::FinalizeEvent(std::addressof(g_pump_wake));
+                std::free(stack);
+                return false;
+            }
+            os::SetThreadCoreMask(std::addressof(g_pump_thread), PreferredCore, EngineCores);
+            os::SetThreadNamePointer(std::addressof(g_pump_thread), "tsnx.Bridge");
+            stack_watch::Add("bridge", std::addressof(g_pump_thread));
+            os::StartThread(std::addressof(g_pump_thread));
+            g_pump_started = true;
+            return true;
+        }
+
+        // The client hands fd to the ssl service: if it's a tunnel
+        // connection, put it behind a bridge first. Nothing to do for any
+        // other socket (its real socket is the connection).
+        void SslBridge(u64 pid, s32 fd) {
+            std::shared_ptr<ClientState> st;
+            {
+                std::scoped_lock lk(g_clients_mutex);
+                if (g_clients) {
+                    for (const auto &w : *g_clients) {
+                        auto c = w.lock();
+                        if (c && c->pid == pid && c->vsock && c->vsock->IsVirtual(fd)) {
+                            st = std::move(c);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!st) return;
+            ::tsnx::Bridge *bridge = nullptr;
+            {
+                std::scoped_lock lk(st->bridge_mutex);
+                if (!st->bridge) {
+                    st->bridge_backend = std::make_unique<HorizonBackend>(st->forward);
+                    st->bridge = std::make_unique<::tsnx::Bridge>(*st->bridge_backend, *g_runtime);
+                }
+                bridge = st->bridge.get();
+            }
+            const bool ok = StartPump() && bridge->Take(*st->vsock, fd);
+            if (ok) {
+                g_pump_kick = true;
+                os::SignalEvent(std::addressof(g_pump_wake));
+                g_runtime->NotifyAll();
+            }
+            if (g_ssl_logged.fetch_add(1) < SslMaxLogged) {
+                Log("ssl mitm: pid %lu fd %d handed to TLS: %s", pid, fd, ok ? "bridged over the tailnet" : "could not bridge it (TLS on it will fail)");
+            }
+        }
+
+        // ---- the ssl service's objects -------------------------------------
+
+        // A call to the real service, sent as the client: Atmosphère's kernel
+        // passes a process id tagged 0xFFFE through unchanged, so the real
+        // context belongs to the client (the ssl service duplicates sockets
+        // from the client's socket stack, not ours).
+        Result CreateRealContext(::Service *fwd, u32 version, u64 pid, ::Service *out) {
+            const struct { u32 version, pad; u64 pid_placeholder; } in = {version, 0, 0};
+            ::Service srv = *fwd;
+            SfBuffer buffers[8] = {};
+            void *raw = serviceMakeRequest(std::addressof(srv), 0, 0, sizeof in, true, SfBufferAttrs{}, buffers, 0, nullptr, 0, nullptr);
+            std::memcpy(raw, std::addressof(in), sizeof in);
+            const u64 tagged = 0xFFFE000000000000ul | pid;
+            std::memcpy(static_cast<u8 *>(armGetTls()) + sizeof(HipcHeader) + sizeof(HipcSpecialHeader), std::addressof(tagged), sizeof tagged);
+            R_TRY(svcSendSyncRequest(srv.session));
+            Handle handles[8] = {};
+            R_RETURN(serviceParseResponse(std::addressof(srv), 0, nullptr, 1, out, SfOutHandleAttrs{}, handles));
+        }
+
+        // Owns a real object (a domain object of the client's session): our
+        // object goes when the client closes its id, and the real one with it.
+        class SslObject {
+            protected:
+                ::Service m_real;
+                u64 m_pid;
+            public:
+                SslObject(const ::Service &real, u64 pid) : m_real(real), m_pid(pid) {}
+                ~SslObject() { serviceClose(std::addressof(m_real)); }
+                SslObject(const SslObject &) = delete;
+                SslObject &operator=(const SslObject &) = delete;
+        };
+
+        class SslConnection : public SslObject {
+            public:
+                using SslObject::SslObject;
+                Result SetSocketDescriptor(sf::Out<s32> out_fd, s32 fd) {
+                    AMS_UNUSED(out_fd);
+                    SslBridge(m_pid, fd);
+                    R_THROW(sm::mitm::ResultShouldForwardToSession());  // the real service takes fd, now a real connection
+                }
+        };
+        static_assert(IsISslConnectionMitm<SslConnection>);
+
+        class SslContext : public SslObject {
+            public:
+                using SslObject::SslObject;
+                Result CreateConnection(sf::Out<sf::SharedPointer<ISslConnectionMitm>> out) {
+                    ::Service conn;
+                    SfDispatchParams d = {};
+                    d.out_num_objects = 1;
+                    d.out_objects = std::addressof(conn);
+                    R_TRY(serviceDispatchImpl(std::addressof(m_real), 2, nullptr, 0, nullptr, 0, d));
+                    const sf::cmif::DomainObjectId id{serviceGetObjectId(std::addressof(conn))};
+                    out.SetValue(sf::CreateSharedObjectEmplaced<ISslConnectionMitm, SslConnection>(conn, m_pid), id);
+                    R_SUCCEED();
+                }
+        };
+        static_assert(IsISslContextMitm<SslContext>);
+
+    }
+
+    class SslMitmService : public sf::MitmServiceImplBase {
+        public:
+            SslMitmService(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : MitmServiceImplBase(std::move(s), c) { g_live_sessions++; }
+            ~SslMitmService() { g_live_sessions--; }
+
+            static bool ShouldMitm(const sm::MitmProcessInfo &c) { return AnswerQuery(IsServedHomebrew(c)); }
+
+            Result CreateContext(sf::Out<sf::SharedPointer<ISslContextMitm>> out, u32 version, const sf::ClientProcessId &client_pid) {
+                // Without a domain our objects would be sessions of their own
+                // with nothing to forward to: leave such a client alone.
+                R_UNLESS(serviceIsDomain(m_forward_service.get()), sm::mitm::ResultShouldForwardToSession());
+                const u64 pid = client_pid.GetValue().value;
+                ::Service ctx;
+                R_TRY(CreateRealContext(m_forward_service.get(), version, pid, std::addressof(ctx)));
+                const sf::cmif::DomainObjectId id{serviceGetObjectId(std::addressof(ctx))};
+                out.SetValue(sf::CreateSharedObjectEmplaced<ISslContextMitm, SslContext>(ctx, pid), id);
+                R_SUCCEED();
+            }
+    };
+    static_assert(IsISslMitm<SslMitmService>);
+
+    namespace {
+
         enum PortIndex {
             PortIndex_BsdU,
             PortIndex_Count,
@@ -948,6 +1208,84 @@ namespace ams::bsd_mitm {
         }
         #pragma GCC diagnostic pop
 
+        // ---- ssl, for TLS on tunnel connections -----------------------------
+
+        enum SslPortIndex {
+            SslPortIndex_Ssl,
+            SslPortIndex_Count,
+        };
+
+        struct SslServerOptions {
+            static constexpr size_t PointerBufferSize   = 0x1000;
+            // libnx makes each ssl session a domain; its contexts and
+            // connections are objects in it.
+            static constexpr size_t MaxDomains          = 8;
+            static constexpr size_t MaxDomainObjects    = 64;
+            static constexpr bool CanDeferInvokeRequest = false;
+            static constexpr bool CanManageMitmServers  = true;
+        };
+        // An app opens one ssl session (no pool): room for a few.
+        constexpr size_t SslMaxSessions = 8;
+
+        class SslServerManager final : public sf::hipc::ServerManager<SslPortIndex_Count, SslServerOptions, SslMaxSessions> {
+            private:
+                virtual Result OnNeedsToAccept(int port_index, Server *server) override {
+                    AMS_UNUSED(port_index);
+                    std::shared_ptr<::Service> fsrv;
+                    sm::MitmProcessInfo client_info;
+                    server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));
+                    ON_SCOPE_EXIT { g_accepted++; };
+                    R_RETURN(this->AcceptMitmImpl(server, sf::CreateSharedObjectEmplaced<ISslMitm, SslMitmService>(decltype(fsrv)(fsrv), client_info), fsrv));
+                }
+        };
+
+        constinit SslServerManager *g_ssl_server_manager = nullptr;
+        // A blocking TLS read holds a thread until it completes.
+        constexpr size_t SslNumThreads = 3;
+        constexpr size_t SslThreadStackSize = 0x4000;
+        constexpr sm::ServiceName SslName = sm::ServiceName::Encode("ssl");
+
+        void LoopSslServerThread(void *) {
+            g_ssl_server_manager->LoopProcess();
+        }
+
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Warray-bounds"
+        bool StartSslMitm(s32 priority) {
+            if (const size_t real = RealPointerBuffer("ssl"); real > SslServerOptions::PointerBufferSize) {
+                Log("ssl mitm: ssl unusable (pointer buffer 0x%zx); TLS over the tailnet will fail", real);
+                return false;
+            }
+            g_ssl_server_manager = new (std::nothrow) SslServerManager();
+            if (!g_ssl_server_manager) {
+                Log("ssl mitm: no memory for the ssl server; TLS over the tailnet will fail");
+                return false;
+            }
+            if (const Result rc = g_ssl_server_manager->RegisterMitmServer<SslMitmService>(SslPortIndex_Ssl, SslName); R_FAILED(rc)) {
+                Log("ssl mitm: registering ssl failed: 0x%x", rc.GetValue());
+                return false;
+            }
+            g_installed_ssl = true;
+            static os::ThreadType threads[SslNumThreads];
+            for (size_t i = 0; i < SslNumThreads; i++) {
+                void *stack = std::aligned_alloc(os::ThreadStackAlignment, SslThreadStackSize);
+                if (stack) stack_watch::Paint(stack, SslThreadStackSize);
+                if (!stack || R_FAILED(os::CreateThread(threads + i, LoopSslServerThread, nullptr, stack, SslThreadStackSize, priority))) {
+                    Log("ssl mitm: cannot create thread %zu", i);
+                    if (i == 0) {  // nobody would answer sm's queries
+                        static_cast<void>(sm::mitm::UninstallMitm(SslName));
+                        g_installed_ssl = false;
+                    }
+                    return i > 0;
+                }
+                os::SetThreadNamePointer(threads + i, "tsnx.SslMitm");
+                stack_watch::Add("mitm:ssl", threads + i);
+                os::StartThread(threads + i);
+            }
+            return true;
+        }
+        #pragma GCC diagnostic pop
+
         // sys-ftpd opened its sockets at boot, before the MITM existed;
         // restart it so its new sessions come through us.
         void RestartSysFtpd() {
@@ -1064,6 +1402,9 @@ namespace ams::bsd_mitm {
             for (size_t i = 0; i < g_num_titles; i++) n += util::SNPrintf(list + n, sizeof list - n, "%s%016lx", i ? ", " : "", g_titles[i]);
             Log("bsd mitm: active for %zu title(s) from mitm_titles: %s", g_num_titles, list);
         }
+        if (StartSslMitm(priority)) {
+            Log("ssl mitm: active for homebrew (TLS on tailnet connections; server %zu KB, %zu threads)", sizeof(SslServerManager) / 1024, SslNumThreads);
+        }
         if (sys_ftpd && StartSystemMitm(priority)) {
             Log("bsd mitm: active for sys-ftpd");
             RestartSysFtpd();
@@ -1096,6 +1437,10 @@ namespace ams::bsd_mitm {
             g_installed = false;
             static_cast<void>(sm::mitm::UninstallMitm(BsdUName));
         }
+        if (g_installed_ssl) {
+            g_installed_ssl = false;
+            static_cast<void>(sm::mitm::UninstallMitm(SslName));
+        }
         if (g_installed_s) {
             g_installed_s = false;
             static_cast<void>(sm::mitm::UninstallMitm(BsdSName));
@@ -1106,7 +1451,7 @@ namespace ams::bsd_mitm {
     StopCheck PrepareStop(u32 *out_homebrew_sessions) {
         auto homebrew = [] { return std::max<s32>(0, g_live_sessions.load() - g_live_sys_ftpd_sessions.load()); };
         *out_homebrew_sessions = 0;
-        if (!g_installed && !g_installed_s) return StopCheck::Ok;
+        if (!g_installed && !g_installed_s && !g_installed_ssl) return StopCheck::Ok;
         if (const s32 n = homebrew(); n > 0) {
             *out_homebrew_sessions = static_cast<u32>(n);
             return StopCheck::Homebrew;
@@ -1141,6 +1486,13 @@ namespace ams::bsd_mitm {
                 return false;
             }
             g_installed = false;
+        }
+        if (g_installed_ssl) {
+            if (const Result rc = sm::mitm::UninstallMitm(SslName); R_FAILED(rc)) {
+                Log("ssl mitm: uninstalling ssl failed: 0x%x", rc.GetValue());
+                return false;
+            }
+            g_installed_ssl = false;
         }
         if (g_installed_s) {
             if (const Result rc = sm::mitm::UninstallMitm(BsdSName); R_FAILED(rc)) {

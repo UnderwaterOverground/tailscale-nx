@@ -89,6 +89,17 @@ public:
     // FIONBIO-style non-blocking toggle (ioctl), tracked like O_NONBLOCK.
     void NoteNonBlocking(int fd, bool on);
 
+    // Moves a tunnel TCP connection off fd, for a client about to hand fd to
+    // another process (the console's ssl service duplicates the real socket,
+    // which for a tunnel connection is only an unconnected placeholder).
+    // Connects the placeholder to `bridge` (a loopback listener in the same
+    // real stack) and forgets fd's virtual side, so fd is a plain real
+    // socket from then on. Returns the engine connection id, now owned by
+    // the caller, with the placeholder's local port in *local_port (to pair
+    // it with the bridge's accepted connection); 0 if fd isn't an IPv4
+    // tunnel TCP connection or the placeholder couldn't connect.
+    int32_t HandOff(int fd, const sockaddr_in &bridge, uint16_t *local_port);
+
     // True if fd is known to this layer and has a virtual side.
     bool IsVirtual(int fd);
     // True if fd was created through this layer.
