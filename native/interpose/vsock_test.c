@@ -157,6 +157,26 @@ static int udp_unconnected(void) {
     return ok;
 }
 
+// A datagram past the tunnel's MTU (3000 bytes: past each project's, 1280,
+// 1420 or 2800): it leaves in IPv4 fragments and the echo comes back in
+// fragments too.
+static int udp_over_mtu(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0, "socket");
+    static char msg[3000], buf[4096];
+    for (size_t i = 0; i < sizeof msg; i++) msg[i] = (char)('a' + i % 26);
+    for (int attempt = 0; attempt < 10; attempt++) {
+        CHECK(sendto(fd, msg, sizeof msg, 0, (struct sockaddr *)&peer, sizeof peer) == (ssize_t)sizeof msg, "sendto");
+        if (!(wait_fd(fd, POLLIN, 1000) & POLLIN)) continue;
+        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        CHECK(n == (ssize_t)sizeof msg && memcmp(buf, msg, sizeof msg) == 0, "echo content");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    CHECK(0, "no UDP echo after 10 attempts");
+}
+
 static int udp_connected(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(fd >= 0, "socket");
@@ -360,6 +380,7 @@ int main(int argc, char **argv) {
     report("udp unconnected", udp_unconnected());
     report("udp connected", udp_connected());
     report("udp bound to wildcard", udp_bound_any());
+    report("udp datagram over the tunnel MTU", udp_over_mtu());
 #ifdef __SWITCH__
     report("udp sendmmsg/recvmmsg, large slots", udp_mmsg());
 #endif

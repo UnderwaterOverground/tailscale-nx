@@ -199,6 +199,8 @@ pub struct Netstack {
     reasm: reasm::Reassembler,
     /// The most recent time [`Self::poll`] saw, for ageing out fragments.
     last_now: Instant,
+    /// IPv4 identification for the next datagram we fragment.
+    next_ip_id: u16,
 }
 
 fn random_ephemeral_port() -> u16 {
@@ -247,6 +249,7 @@ impl Netstack {
             budget: BUDGET,
             reasm: reasm::Reassembler::new(),
             last_now: now,
+            next_ip_id: random_ephemeral_port(),
         }
     }
 
@@ -420,9 +423,21 @@ impl Netstack {
     pub fn udp_send_to(&mut self, id: SockId, data: &[u8], dst: SocketAddr) -> Result<(), NetError> {
         let Some(Sock::Udp { port, .. }) = self.socks.get(&id) else { return Err(NetError::InvalidSocket) };
         let src = self.addrs.iter().copied().find(|a| a.is_ipv4() == dst.is_ipv4()).ok_or(NetError::Invalid)?;
-        let pkt = udp::build(SocketAddr::new(src, *port), dst, data, MTU).ok_or(NetError::Invalid)?;
-        if !self.dev.outbound_full() {
-            self.dev.outbound.push_back(pkt);
+        let src = SocketAddr::new(src, *port);
+        if let Some(pkt) = udp::build(src, dst, data, MTU) {
+            if !self.dev.outbound_full() {
+                self.dev.outbound.push_back(pkt);
+            }
+            return Ok(());
+        }
+        // Past the tunnel's MTU: send it in fragments, as any IP stack would
+        // (games send datagrams a little over it; the far end reassembles).
+        let id = self.next_ip_id;
+        self.next_ip_id = id.wrapping_add(1);
+        let frags = udp::fragments_v4(src, dst, data, MTU, id).ok_or(NetError::Invalid)?;
+        // All or none: a datagram missing a fragment is lost anyway.
+        if self.dev.outbound.len() + frags.len() <= OUT_PKTS {
+            self.dev.outbound.extend(frags);
         }
         Ok(())
     }
@@ -804,6 +819,38 @@ mod udp {
         };
         p[ip_len + 6..ip_len + 8].copy_from_slice(&sum.to_be_bytes());
         Some(p)
+    }
+
+    /// One IPv4 datagram too big for `mtu`, as fragments (RFC 791) that all
+    /// carry `id`. None for IPv6 (we add no fragment header) or past what
+    /// IPv4 can carry.
+    pub fn fragments_v4(src: SocketAddr, dst: SocketAddr, data: &[u8], mtu: usize, id: u16) -> Option<Vec<Vec<u8>>> {
+        const IHL: usize = 20;
+        if !src.is_ipv4() || IHL + 8 + data.len() > usize::from(u16::MAX) || mtu < IHL + 8 {
+            return None;
+        }
+        let full = build(src, dst, data, usize::MAX)?;
+        let body = &full[IHL..];
+        let per = (mtu - IHL) / 8 * 8;  // every fragment but the last carries a multiple of 8
+        let mut out = Vec::with_capacity(body.len().div_ceil(per));
+        let mut off = 0;
+        while off < body.len() {
+            let len = per.min(body.len() - off);
+            let more = off + len < body.len();
+            let mut f = Vec::with_capacity(IHL + len);
+            f.extend_from_slice(&full[..IHL]);
+            f[2..4].copy_from_slice(&((IHL + len) as u16).to_be_bytes());
+            f[4..6].copy_from_slice(&id.to_be_bytes());
+            let frag = ((off / 8) as u16) | if more { 0x2000 } else { 0 };  // no DF
+            f[6..8].copy_from_slice(&frag.to_be_bytes());
+            f[10..12].copy_from_slice(&[0, 0]);
+            let sum = !fold(sum_bytes(0, &f[..IHL]));
+            f[10..12].copy_from_slice(&sum.to_be_bytes());
+            f.extend_from_slice(&body[off..off + len]);
+            out.push(f);
+            off += len;
+        }
+        Some(out)
     }
 
     fn sum_bytes(mut acc: u32, b: &[u8]) -> u32 {
@@ -1491,6 +1538,47 @@ mod tests {
         let (got, from) = recv_one(&mut net, sock).expect("datagram delivered");
         assert_eq!(got, payload);
         assert_eq!(from, src);
+    }
+
+    /// A datagram over the MTU leaves as valid IPv4 fragments that the far
+    /// end reassembles; IPv6 has no fragmenting here and fails.
+    #[test]
+    fn sends_large_udp_as_fragments() {
+        use smoltcp::wire::Ipv4Packet;
+        let a_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+        let b_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2));
+        let mut a = Netstack::new(Instant::from_millis(0));
+        a.set_addresses(&[a_ip]);
+        let mut b = Netstack::new(Instant::from_millis(0));
+        b.set_addresses(&[b_ip]);
+        let tx = a.udp_bind(5000).unwrap();
+        let rx = b.udp_bind(6000).unwrap();
+        // 1431 bytes: a game's datagram, past our MTU.
+        for size in [1431usize, 4000] {
+            let payload: Vec<u8> = (0..size as u32).map(|i| (i * 13) as u8).collect();
+            a.udp_send_to(tx, &payload, SocketAddr::new(b_ip, 6000)).unwrap();
+            let pkts: Vec<Vec<u8>> = a.take_outbound().collect();
+            assert!(pkts.len() > 1);
+            let id = Ipv4Packet::new_checked(&pkts[0][..]).unwrap().ident();
+            for p in &pkts {
+                assert!(p.len() <= MTU);
+                let ip = Ipv4Packet::new_checked(&p[..]).unwrap();
+                assert!(ip.verify_checksum());
+                assert_eq!(ip.ident(), id);
+                assert!(!ip.dont_frag());
+                b.inject(p.clone());
+            }
+            let (got, from) = recv_one(&mut b, rx).expect("datagram reassembled");
+            assert_eq!(got, payload);
+            assert_eq!(from, SocketAddr::new(a_ip, 5000));
+        }
+
+        let v6 = IpAddr::V6("fd7a:115c:a1e0::1".parse().unwrap());
+        let mut c = Netstack::new(Instant::from_millis(0));
+        c.set_addresses(&[v6]);
+        let s6 = c.udp_bind(5000).unwrap();
+        let dst6 = SocketAddr::new(IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap()), 6000);
+        assert!(c.udp_send_to(s6, &[0; 2000], dst6).is_err());
     }
 
     /// Fragments reassemble regardless of arrival order.
