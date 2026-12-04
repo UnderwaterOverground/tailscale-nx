@@ -11,7 +11,9 @@ namespace ams::stack_watch {
     namespace {
 
         constexpr u8 Pattern = 0xA5;
-        constexpr size_t MaxStacks = 12;
+        // main, power, appcheck, ctl, 6 mitm, 2 mitm:s, 3 mitm:ssl, bridge,
+        // and room to spare: a thread past the limit is silently not watched.
+        constexpr size_t MaxStacks = 20;
 
         struct Stack {
             const char *name;
