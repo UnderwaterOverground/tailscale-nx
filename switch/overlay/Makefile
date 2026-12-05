@@ -42,7 +42,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 APP_TITLE	:=	Tailscale
 APP_AUTHOR	:=	UnderwaterOverground
-APP_VERSION :=	1.4.2
+APP_VERSION :=	1.4.3
 
 TARGET		:=	tailscale-nx
 BUILD		:=	build
