@@ -33,7 +33,10 @@ namespace ams::bsd_mitm {
     // Nintendo's 01... range, so this is for forwarders inside it. Only
     // with the homebrew scope (mitm=off means no MITM at all); malformed
     // entries are logged and skipped.
-    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles);
+    //
+    // `tls`: also serve homebrew's ssl sessions, so TLS works on tunnel
+    // connections (config.ini's mitm_tls, on unless "off").
+    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls);
 
     // Cores for the engine loop and the threads serving homebrew's socket
     // calls: core 2 first. Core 3, where sysmodules run, also runs the

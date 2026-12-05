@@ -1351,7 +1351,7 @@ namespace ams::bsd_mitm {
 
     }
 
-    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles) {
+    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls) {
         if (scope == Scope::Off) {
             Log("bsd mitm: off (mitm=off in config.ini)%s", titles[0] ? "; mitm_titles ignored" : "");
             return false;
@@ -1402,7 +1402,9 @@ namespace ams::bsd_mitm {
             for (size_t i = 0; i < g_num_titles; i++) n += util::SNPrintf(list + n, sizeof list - n, "%s%016lx", i ? ", " : "", g_titles[i]);
             Log("bsd mitm: active for %zu title(s) from mitm_titles: %s", g_num_titles, list);
         }
-        if (StartSslMitm(priority)) {
+        if (!tls) {
+            Log("ssl mitm: off (mitm_tls=off in config.ini); TLS to tunnel addresses will fail");
+        } else if (StartSslMitm(priority)) {
             Log("ssl mitm: active for homebrew (TLS on tailnet connections; server %zu KB, %zu threads)", sizeof(SslServerManager) / 1024, SslNumThreads);
         }
         if (sys_ftpd && StartSystemMitm(priority)) {
