@@ -301,7 +301,10 @@ Result VSock::Connect(int fd, const sockaddr *addr, socklen_t len) {
         return Result::Ok(0);
     }
     if (v.tcp) return Fail(v.connecting ? Err::InProgress : Err::IsConn);
-    int32_t id = rt_.With([&](TsnxEngine *e) { return tsnx_net_tcp_connect(e, &dst); });
+    // From the port the socket was bound to, if any (NFS servers and the
+    // like only accept clients on ports below 1024).
+    const uint16_t local_port = v.port;
+    int32_t id = rt_.With([&](TsnxEngine *e) { return tsnx_net_tcp_connect_from(e, &dst, local_port); });
     if (id <= 0) return EngineErr(id);
     v.tcp = id;
     v.virtual_only = true;

@@ -379,6 +379,15 @@ pub unsafe extern "C" fn tsnx_net_tcp_connect(e: *mut TsnxEngine, dst: *const Ts
     with_net(e, |n| n.tcp_connect(dst).map(|id| id as i32).unwrap_or_else(err))
 }
 
+/// [`tsnx_net_tcp_connect`] from local port `local_port` (0: any), for a
+/// socket the app bound first. TSNX_EADDRINUSE if that port already has a
+/// connection to `dst`.
+#[no_mangle]
+pub unsafe extern "C" fn tsnx_net_tcp_connect_from(e: *mut TsnxEngine, dst: *const TsnxAddr, local_port: u16) -> i32 {
+    let Some(dst) = to_sockaddr(&*dst) else { return TSNX_EINVAL };
+    with_net(e, |n| n.tcp_connect_from(dst, local_port).map(|id| id as i32).unwrap_or_else(err))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tsnx_net_tcp_listen(e: *mut TsnxEngine, port: u16, backlog: u32) -> i32 {
     with_net(e, |n| n.tcp_listen(port, backlog as usize).map(|id| id as i32).unwrap_or_else(err))

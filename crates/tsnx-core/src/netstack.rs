@@ -342,8 +342,28 @@ impl Netstack {
     // ---- socket API ------------------------------------------------------
 
     pub fn tcp_connect(&mut self, remote: SocketAddr) -> Result<SockId, NetError> {
+        self.tcp_connect_from(remote, 0)
+    }
+
+    /// [`Self::tcp_connect`] from a chosen local port (the one a socket was
+    /// bound to; servers such as NFS only accept clients on ports below
+    /// 1024). 0 picks an ephemeral one. Fails with `AddrInUse` if a
+    /// connection from that port to `remote` already exists.
+    pub fn tcp_connect_from(&mut self, remote: SocketAddr, local_port: u16) -> Result<SockId, NetError> {
+        if local_port != 0 {
+            let taken = self.socks.values().any(|s| match s {
+                Sock::Tcp(h) => {
+                    let sock = self.sockets.get::<tcp::Socket>(*h);
+                    sock.local_endpoint().is_some_and(|l| l.port == local_port) && sock.remote_endpoint().map(socket_addr) == Some(remote)
+                }
+                _ => false,
+            });
+            if taken {
+                return Err(NetError::AddrInUse);
+            }
+        }
         let handle = self.new_tcp()?;
-        let port = self.ephemeral_port();
+        let port = if local_port != 0 { local_port } else { self.ephemeral_port() };
         let sock = self.sockets.get_mut::<tcp::Socket>(handle);
         if sock.connect(self.iface.context(), endpoint(remote), port).is_err() {
             self.remove_tcp(handle);
@@ -1340,6 +1360,22 @@ mod tests {
         assert_eq!(d.dst, "100.64.0.2:53".parse().unwrap());
         assert_eq!(&v4[d.payload], b"hello");
         assert!(udp::build("100.64.0.1:1".parse().unwrap(), "100.64.0.2:1".parse().unwrap(), &[0; MTU], MTU).is_none());
+    }
+
+    #[test]
+    fn tcp_connects_from_a_chosen_local_port() {
+        let mut n = Netstack::new(Instant::from_nanos(0));
+        n.set_addresses(&["100.64.0.1".parse().unwrap()]);
+        let peer: SocketAddr = "100.64.0.2:2049".parse().unwrap();
+        let t = n.tcp_connect_from(peer, 1000).unwrap();
+        assert_eq!(n.local_addr(t).unwrap().port(), 1000);
+        // The same pair again can't be told apart; another peer or port can.
+        assert_eq!(n.tcp_connect_from(peer, 1000), Err(NetError::AddrInUse));
+        assert!(n.tcp_connect_from("100.64.0.3:2049".parse().unwrap(), 1000).is_ok());
+        assert!(n.tcp_connect_from(peer, 1001).is_ok());
+        // 0: an ephemeral port, as tcp_connect picks.
+        let e = n.tcp_connect_from(peer, 0).unwrap();
+        assert!(EPHEMERAL_PORTS.contains(&n.local_addr(e).unwrap().port()));
     }
 
     #[test]
