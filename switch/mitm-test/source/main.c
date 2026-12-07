@@ -6,6 +6,16 @@
 //
 // The peer needs TCP+UDP echo on port 7 (tools/echo-server.py).
 //
+// "bsds" as the first argument, before any of the modes here, opens the
+// system socket service (bsd:s) instead, as homebrew using libnx's
+// BsdServiceType_System does: the same tests then go through the
+// sysmodule's bsd:s MITM.
+//
+//   nxlink -s mitm-test.nro [bsds] lowport <ip> <port> <local port>
+//
+// connects from a chosen local port (below 1024 needs bsds) and holds the
+// connection for 3 s: the peer (`nc -lv <port>`) shows the port it came from.
+//
 //   nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]
 //
 // instead does an HTTPS GET through the console's ssl service at each
@@ -20,7 +30,8 @@
 // holds n TLS reads open for that long at once (the server's ?delay), and
 // meanwhile times opening the ssl service twice and a call on each: while
 // every one of the sysmodule's ssl threads waits on a read, a new session
-// waits for one to come free.
+// waits for one to come free. It also times a new bsd:s session then: sm
+// holds those back while a session of the sysmodule's waits to be accepted.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -219,6 +230,13 @@ static int tls_hold(const char *target, int n, int secs) {
     // a stalled sm from waiting ssl lookups.
     Thread probe;
     const bool probing = R_SUCCEEDED(threadCreate(&probe, open_other, NULL, NULL, 0x4000, 0x2C, -2)) && R_SUCCEEDED(threadStart(&probe));
+    {
+        Service bsd;
+        const u64 b0 = now_ms();
+        const Result r = smGetService(&bsd, "bsd:s");
+        printf("     tlshold: opening \"bsd:s\" during the hold: %lu ms (0x%x)\n", now_ms() - b0, r);
+        if (R_SUCCEEDED(r)) serviceClose(&bsd);
+    }
     rc |= ssl_open_timed("first open during the hold");
     rc |= ssl_open_timed("second open during the hold");
     printf("     tlshold: both opens done %lu ms into the hold (+3 s)\n", now_ms() - t0);
@@ -238,12 +256,50 @@ static int tls_hold(const char *target, int n, int secs) {
     return rc;
 }
 
+// Connects to ip:port from local_port and holds the connection briefly.
+static int low_port(const char *ip, int port, int local_port) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_port = htons(local_port)};
+    struct sockaddr_in remote = {.sin_family = AF_INET, .sin_port = htons(port)};
+    int rc = 1;
+    if (fd < 0 || inet_pton(AF_INET, ip, &remote.sin_addr) != 1) {
+        printf("FAIL lowport: socket or address\n");
+    } else if (bind(fd, (struct sockaddr *)&local, sizeof local) != 0) {
+        printf("FAIL lowport: bind to %d: %s\n", local_port, strerror(errno));
+    } else if (connect(fd, (struct sockaddr *)&remote, sizeof remote) != 0) {
+        printf("FAIL lowport: connect: %s\n", strerror(errno));
+    } else {
+        struct sockaddr_in self = {0};
+        socklen_t len = sizeof self;
+        getsockname(fd, (struct sockaddr *)&self, &len);
+        printf("PASS lowport: connected to %s:%d from local port %d (asked for %d); check the peer saw the same\n", ip, port, ntohs(self.sin_port), local_port);
+        rc = ntohs(self.sin_port) == local_port ? 0 : 1;
+        svcSleepThread(3000000000ULL);
+    }
+    if (fd >= 0) close(fd);
+    return rc;
+}
+
 int main(int argc, char **argv) {
-    socketInitializeDefault();
+    Result init;
+    const bool bsds = argc >= 2 && strcmp(argv[1], "bsds") == 0;
+    if (bsds) {
+        SocketInitConfig conf = *socketGetDefaultInitConfig();
+        conf.bsd_service_type = BsdServiceType_System;
+        init = socketInitialize(&conf);
+        argv[1] = argv[0];
+        argv++;
+        argc--;
+    } else {
+        init = socketInitializeDefault();
+    }
+    if (R_FAILED(init)) return 2;  // no sockets: nowhere to print to either
     nxlinkStdio();
-    printf("tailscale-nx MITM test\n");
+    printf("tailscale-nx MITM test (%s)\n", bsds ? "bsd:s" : "bsd:u");
     int rc = 2;
-    if (argc >= 5 && strcmp(argv[1], "tlshold") == 0) {
+    if (argc >= 5 && strcmp(argv[1], "lowport") == 0) {
+        rc = low_port(argv[2], atoi(argv[3]), atoi(argv[4]));
+    } else if (argc >= 5 && strcmp(argv[1], "tlshold") == 0) {
         if (R_FAILED(sslInitialize(4))) {
             printf("FAIL tlshold: no ssl service\n");
         } else {
@@ -261,7 +317,8 @@ int main(int argc, char **argv) {
     } else if (argc >= 2) {
         rc = vsock_test_main(argc, argv);
     } else {
-        printf("usage: nxlink -s mitm-test.nro <tailnet peer ip> [<ip:port>]\n"
+        printf("usage: nxlink -s mitm-test.nro [bsds] <tailnet peer ip> [<ip:port>]\n"
+               "       nxlink -s mitm-test.nro [bsds] lowport <ip> <port> <local port>\n"
                "       nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]\n"
                "       nxlink -s mitm-test.nro tlshold <ip:port> <n> <seconds>\n");
     }

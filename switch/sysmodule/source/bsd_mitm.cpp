@@ -2,9 +2,16 @@
 //
 // Request layouts follow libnx's bsd.c (what homebrew sends). A handler either
 // serves the call through VSock or returns ResultShouldForwardToSession, which
-// passes the original request to the real bsd:u untouched. Only sockets VSock
+// passes the original request to the real service untouched. Only sockets VSock
 // tracks (created while the MITM was active) can become virtual; for all
 // others every command is forwarded, so plain networking costs one extra hop.
+//
+// Homebrew is served on bsd:u and on bsd:s (libnx's BsdServiceType_System or
+// _Auto, which apps pick to bind ports below 1024). Every system service
+// opens bsd:s too, and sm holds all of them back while one session of ours
+// waits to be acknowledged, so bsd:s has its own small server whose threads
+// only accept: a homebrew session is handed to the bsd:u server's threads at
+// once, and their blocking calls never keep the next acknowledgement waiting.
 #include <stratosphere.hpp>
 
 #include <arpa/inet.h>
@@ -101,6 +108,7 @@ namespace ams::bsd_mitm {
         constinit Scope g_scope = Scope::Off;
         constinit bool g_installed = false;
         constinit bool g_sys_ftpd = false;
+        constinit bool g_bsd_s_homebrew = false;  // homebrew's bsd:s sessions too (mitm_bsd_s)
         constinit bool g_installed_s = false;
         constinit bool g_installed_ssl = false;
         constexpr sm::ServiceName BsdUName = sm::ServiceName::Encode("bsd:u");
@@ -155,10 +163,20 @@ namespace ams::bsd_mitm {
             }
         }
 
+        // Processes pm has said aren't the application (homebrew sysmodules
+        // with their own program IDs): asked once each, not on every session
+        // they open, since sm waits on the answer. Process ids aren't reused.
+        // Only the query thread touches this.
+        constexpr size_t MaxNotApps = 32;
+        constinit u64 g_not_apps[MaxNotApps] = {};
+        constinit size_t g_num_not_apps = 0;
+
         // On libstratosphere's query thread, while sm waits: never block long.
         bool IsRunningApplication(const sm::MitmProcessInfo &c) {
             if (!g_app_check) return false;
             if (g_app_pid.load() == c.process_id.value) return true;
+            const size_t known = std::min(g_num_not_apps, MaxNotApps);
+            if (std::find(g_not_apps, g_not_apps + known, c.process_id.value) != g_not_apps + known) return false;
             bool idle = false;
             if (!g_app_check_busy.compare_exchange_strong(idle, true)) return false;  // still waiting on pm
             g_app_check_program = c.program_id.value;
@@ -168,15 +186,20 @@ namespace ams::bsd_mitm {
             if (!os::TimedWaitEvent(std::addressof(g_app_check_answer), AppCheckTimeout)) {
                 if (g_app_check_waiting.exchange(false)) return false;  // the thread logs the late answer
             }
-            return g_app_pid.load() == c.process_id.value;
+            if (g_app_pid.load() == c.process_id.value) return true;
+            g_not_apps[g_num_not_apps++ % MaxNotApps] = c.process_id.value;  // pm answered: not the application
+            return false;
         }
 
         // Homebrew, forwarders and mitm_titles (not sys-ftpd), for bsd:u and ssl.
         bool IsServedHomebrew(const sm::MitmProcessInfo &c) {
             if (g_scope != Scope::Homebrew) return false;
+            // sys-ftpd is served or not by mitm=...,sys-ftpd alone (it's
+            // restarted and counted apart), even if mitm_titles lists it.
+            if (c.program_id.value == SysFtpdProgramId) return false;
             if (c.override_status.IsHbl() || IsListedTitle(c.program_id.value)) return true;
             // Asking pm can take a moment, so only for possible forwarders.
-            return !IsNintendoId(c.program_id.value) && c.program_id.value != SysFtpdProgramId && IsRunningApplication(c);
+            return !IsNintendoId(c.program_id.value) && IsRunningApplication(c);
         }
 
         void StartAppCheck(s32 priority) {
@@ -502,9 +525,11 @@ namespace ams::bsd_mitm {
         private:
             // Null if we couldn't set up (then every call is forwarded).
             std::shared_ptr<ClientState> m_state;
+            const bool m_system;                    // came in through bsd:s
+            std::atomic<bool> m_announced = false;  // logged (on its first socket)
 
         public:
-            BsdMitmService(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : MitmServiceImplBase(std::move(s), c) {
+            BsdMitmService(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c, bool system) : MitmServiceImplBase(std::move(s), c), m_system(system) {
                 g_live_sessions++;
                 if (m_client_info.program_id.value == SysFtpdProgramId) g_live_sys_ftpd_sessions++;
                 auto st = std::make_shared<ClientState>();
@@ -517,7 +542,8 @@ namespace ams::bsd_mitm {
                 st->vsock->SetEagerDualUdp(false);
                 AddClient(st);
                 m_state = std::move(st);
-                Log("bsd mitm: session from program %016lx (pid %lu)", m_client_info.program_id.value, pid);
+                // Not logged here: this runs where sessions are accepted, and
+                // a log line can wait on the SD card (see Socket).
             }
 
             ~BsdMitmService() {
@@ -529,7 +555,7 @@ namespace ams::bsd_mitm {
 
             static bool ShouldMitm(const sm::MitmProcessInfo &c) {
                 // sys-ftpd builds whose libnx prefers bsd:u come through here.
-                if (g_sys_ftpd && c.program_id.value == SysFtpdProgramId) return AnswerQuery(true);
+                if (c.program_id.value == SysFtpdProgramId) return AnswerQuery(g_sys_ftpd);
                 return AnswerQuery(IsServedHomebrew(c));
             }
 
@@ -578,6 +604,9 @@ namespace ams::bsd_mitm {
 
         public:
             Result Socket(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 domain, s32 type, s32 protocol) {
+                if (!m_announced.exchange(true)) {
+                    Log("bsd mitm: serving program %016lx (pid %lu) on %s", m_client_info.program_id.value, m_client_info.process_id.value, m_system ? "bsd:s" : "bsd:u");
+                }
                 R_UNLESS(V() != nullptr, sm::mitm::ResultShouldForwardToSession());
                 R_RETURN(ReplyLogged("socket", -1, out_ret, out_errno, V()->Socket(domain, type, protocol)));
             }
@@ -1094,31 +1123,65 @@ namespace ams::bsd_mitm {
             static constexpr bool CanManageMitmServers  = true;
         };
 
+        // A new session on a MITM port: acknowledges it to sm, accepts it,
+        // and registers it with `homebrew` (or `sys_ftpd`, for that program).
+        // Always succeeds: a failure returned from OnNeedsToAccept aborts the
+        // process (libstratosphere's server loop), and with it every app's
+        // sockets. A session we can't take (no slot left, usually) is closed
+        // instead, which the client sees as its socket service failing.
+        constinit std::atomic<u32> g_rejected_logged = 0;
+
+        template<typename Server>  // ServerManagerBase::Server, which only the managers can name
+        Result AcceptBsdSession(Server *server, sf::hipc::ServerSessionManager *homebrew, sf::hipc::ServerSessionManager *sys_ftpd, bool system) {
+            std::shared_ptr<::Service> fsrv;
+            sm::MitmProcessInfo client_info;
+            server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));
+            ON_SCOPE_EXIT { g_accepted++; };  // after the session object exists (and counts), or is gone again
+            os::NativeHandle session = os::InvalidNativeHandle;
+            if (const Result rc = server->AcceptSessionHandle(std::addressof(session)); R_FAILED(rc)) {
+                // Nothing was taken off the port. fsrv closes the real session.
+                if (g_rejected_logged.fetch_add(1) < 8) Log("bsd mitm: accepting a session from program %016lx failed: 0x%x", client_info.program_id.value, rc.GetValue());
+                R_SUCCEED();
+            }
+            Result rc = sf::hipc::ResultOutOfSessionMemory();
+            // Registering aborts on a pointer buffer larger than ours (Start checked the service's).
+            if (fsrv->pointer_buffer_size <= PointerBufferSize) {
+                auto *manager = client_info.program_id.value == SysFtpdProgramId ? sys_ftpd : homebrew;
+                rc = manager->RegisterMitmSession(session, sf::cmif::ServiceObjectHolder(sf::CreateSharedObjectEmplaced<IBsdMitm, BsdMitmService>(decltype(fsrv)(fsrv), client_info, system)), std::move(fsrv));
+            }
+            if (R_FAILED(rc)) {
+                os::CloseNativeHandle(session);
+                if (g_rejected_logged.fetch_add(1) < 8) {
+                    Log("bsd mitm: no room for another session (program %016lx, %s): 0x%x; its sockets won't work", client_info.program_id.value, system ? "bsd:s" : "bsd:u", rc.GetValue());
+                }
+            }
+            R_SUCCEED();
+        }
+
         class ServerManager final : public sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessions> {
             private:
                 virtual Result OnNeedsToAccept(int port_index, Server *server) override {
                     AMS_UNUSED(port_index);
-                    std::shared_ptr<::Service> fsrv;
-                    sm::MitmProcessInfo client_info;
-                    server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));
-                    ON_SCOPE_EXIT { g_accepted++; };  // after the session object exists (and counts)
-                    R_RETURN(this->AcceptMitmImpl(server, sf::CreateSharedObjectEmplaced<IBsdMitm, BsdMitmService>(decltype(fsrv)(fsrv), client_info), fsrv));
+                    R_RETURN(AcceptBsdSession(server, this, this, false));
                 }
         };
 
         ServerManager g_server_manager;
 
-        // ---- bsd:s, for sys-ftpd only ----------------------------------------
+        // ---- bsd:s: homebrew that asks for it, and sys-ftpd ------------------
 
-        // Every system service that uses sockets opens bsd:s, and sm asks us
-        // about each new session: this manager has its own threads so those
-        // queries never wait behind a homebrew app's blocking call, and it
-        // only takes sys-ftpd (which keeps its sockets non-blocking).
+        // Every system service that uses sockets opens bsd:s, and while a
+        // session we said yes to waits for our acknowledgement, sm holds
+        // back everyone else's. So this manager's threads never run a
+        // homebrew app's (blocking) calls: they acknowledge, pass a homebrew
+        // session to the bsd:u manager's threads, and serve only sys-ftpd
+        // themselves (which keeps its sockets non-blocking).
         class BsdSystemMitmService : public BsdMitmService {
             public:
                 using BsdMitmService::BsdMitmService;
                 static bool ShouldMitm(const sm::MitmProcessInfo &c) {
-                    return AnswerQuery(g_sys_ftpd && c.program_id.value == SysFtpdProgramId);
+                    if (c.program_id.value == SysFtpdProgramId) return AnswerQuery(g_sys_ftpd);
+                    return AnswerQuery(g_bsd_s_homebrew && IsServedHomebrew(c));
                 }
         };
 
@@ -1130,15 +1193,11 @@ namespace ams::bsd_mitm {
             private:
                 virtual Result OnNeedsToAccept(int port_index, Server *server) override {
                     AMS_UNUSED(port_index);
-                    std::shared_ptr<::Service> fsrv;
-                    sm::MitmProcessInfo client_info;
-                    server->AcknowledgeMitmSession(std::addressof(fsrv), std::addressof(client_info));
-                    ON_SCOPE_EXIT { g_accepted++; };
-                    R_RETURN(this->AcceptMitmImpl(server, sf::CreateSharedObjectEmplaced<IBsdMitm, BsdSystemMitmService>(decltype(fsrv)(fsrv), client_info), fsrv));
+                    R_RETURN(AcceptBsdSession(server, std::addressof(g_server_manager), this, true));
                 }
         };
 
-        // Allocated only when sys-ftpd is served (it's ~30 KB of session
+        // Allocated only when bsd:s is served (it's ~30 KB of session
         // storage plus the thread stacks).
         constinit SystemServerManager *g_system_server_manager = nullptr;
         constexpr size_t SystemNumThreads = 2;  // one may sit in sys-ftpd's 250 ms poll
@@ -1171,21 +1230,18 @@ namespace ams::bsd_mitm {
         // heap object can't hold one; that path is never taken.
         #pragma GCC diagnostic push
         #pragma GCC diagnostic ignored "-Warray-bounds"
-        bool StartSystemMitm(s32 priority) {
+        bool StartSystemMitm(s32 priority, bool homebrew) {
             if (const size_t real = RealPointerBuffer("bsd:s"); real > PointerBufferSize) {
-                Log("bsd mitm: bsd:s unusable (pointer buffer 0x%zx); sys-ftpd stays LAN-only", real);
+                Log("bsd mitm: bsd:s unusable (pointer buffer 0x%zx); not serving it", real);
                 return false;
             }
             g_system_server_manager = new (std::nothrow) SystemServerManager();
             if (!g_system_server_manager) {
-                Log("bsd mitm: no memory for the bsd:s server; sys-ftpd stays LAN-only");
+                Log("bsd mitm: no memory for the bsd:s server; not serving it");
                 return false;
             }
-            if (const Result rc = g_system_server_manager->RegisterMitmServer<BsdSystemMitmService>(0, BsdSName); R_FAILED(rc)) {
-                Log("bsd mitm: registering bsd:s failed: 0x%x", rc.GetValue());
-                return false;
-            }
-            g_installed_s = true;
+            // Both threads exist before sm can send us a session: one alone
+            // could be in sys-ftpd's poll when an acknowledgement is due.
             static os::ThreadType threads[SystemNumThreads];
             for (size_t i = 0; i < SystemNumThreads; i++) {
                 void *stack = std::aligned_alloc(os::ThreadStackAlignment, ThreadStackSize);
@@ -1193,14 +1249,22 @@ namespace ams::bsd_mitm {
                 // the original pages (see stack_watch.hpp).
                 if (stack) stack_watch::Paint(stack, ThreadStackSize);
                 if (!stack || R_FAILED(os::CreateThread(threads + i, LoopSystemServerThread, nullptr, stack, ThreadStackSize, priority))) {
-                    Log("bsd mitm: cannot create bsd:s thread %zu", i);
-                    if (i == 0) {
-                        static_cast<void>(sm::mitm::UninstallMitm(BsdSName));  // nobody would answer sm's queries
-                        g_installed_s = false;
-                    }
-                    return i > 0;
+                    Log("bsd mitm: cannot create bsd:s thread %zu; not serving it", i);
+                    std::free(stack);
+                    for (size_t k = 0; k < i; k++) os::DestroyThread(threads + k);  // never started
+                    return false;
                 }
                 os::SetThreadNamePointer(threads + i, "tsnx.BsdSMitm");
+            }
+            g_bsd_s_homebrew = homebrew;  // before sm can ask
+            if (const Result rc = g_system_server_manager->RegisterMitmServer<BsdSystemMitmService>(0, BsdSName); R_FAILED(rc)) {
+                Log("bsd mitm: registering bsd:s failed: 0x%x", rc.GetValue());
+                g_bsd_s_homebrew = false;
+                for (size_t i = 0; i < SystemNumThreads; i++) os::DestroyThread(threads + i);
+                return false;
+            }
+            g_installed_s = true;
+            for (size_t i = 0; i < SystemNumThreads; i++) {
                 stack_watch::Add("mitm:s", threads + i);
                 os::StartThread(threads + i);
             }
@@ -1351,7 +1415,7 @@ namespace ams::bsd_mitm {
 
     }
 
-    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls) {
+    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls, bool bsd_s) {
         if (scope == Scope::Off) {
             Log("bsd mitm: off (mitm=off in config.ini)%s", titles[0] ? "; mitm_titles ignored" : "");
             return false;
@@ -1407,9 +1471,10 @@ namespace ams::bsd_mitm {
         } else if (StartSslMitm(priority)) {
             Log("ssl mitm: active for homebrew (TLS on tailnet connections; server %zu KB, %zu threads)", sizeof(SslServerManager) / 1024, SslNumThreads);
         }
-        if (sys_ftpd && StartSystemMitm(priority)) {
-            Log("bsd mitm: active for sys-ftpd");
-            RestartSysFtpd();
+        if (!bsd_s) Log("bsd mitm: bsd:s left alone (mitm_bsd_s=off in config.ini); homebrew that uses it won't reach the tailnet");
+        if ((sys_ftpd || bsd_s) && StartSystemMitm(priority, bsd_s)) {
+            Log("bsd mitm: bsd:s active for %s%s", bsd_s ? "homebrew" : "sys-ftpd", bsd_s && sys_ftpd ? " and sys-ftpd" : "");
+            if (sys_ftpd) RestartSysFtpd();
         }
         return true;
     }
@@ -1446,7 +1511,7 @@ namespace ams::bsd_mitm {
         if (g_installed_s) {
             g_installed_s = false;
             static_cast<void>(sm::mitm::UninstallMitm(BsdSName));
-            RestartSysFtpdDirect();
+            if (g_sys_ftpd) RestartSysFtpdDirect();
         }
     }
 
@@ -1464,8 +1529,18 @@ namespace ams::bsd_mitm {
         }
         // An acknowledgement takes a server thread a moment; with no
         // homebrew sessions none of them is held up by a blocking call.
+        const u32 accepted_before = g_accepted.load();
         for (int i = 0; i < 100 && PendingAcknowledgements() != 0; i++) os::SleepThread(TimeSpan::FromMilliSeconds(10));
-        const u32 pending = PendingAcknowledgements();
+        u32 pending = PendingAcknowledgements();
+        if (pending != 0 && g_accepted.load() == accepted_before) {
+            // Nothing arrived in a second with every thread free: these are
+            // sessions we said yes to that sm never sent (its connection to
+            // the real service failed, so it isn't waiting on us either).
+            Log("bsd mitm: %u session(s) we agreed to serve never arrived; not waiting for them", pending);
+            std::scoped_lock lk(g_query_mutex);
+            g_answered_yes = g_accepted.load();
+            pending = 0;
+        }
         const s32 n = homebrew();  // a session acknowledged just now counts too
         if (n > 0 || pending != 0) {
             CancelStop();
@@ -1502,8 +1577,10 @@ namespace ams::bsd_mitm {
                 return false;
             }
             g_installed_s = false;
-            Log("bsd mitm: restarting sys-ftpd so it no longer goes through us");
-            RestartSysFtpdDirect();
+            if (g_sys_ftpd) {
+                Log("bsd mitm: restarting sys-ftpd so it no longer goes through us");
+                RestartSysFtpdDirect();
+            }
         }
         // Left: sys-ftpd's sessions, closing as its old process goes away.
         for (int i = 0; i < 300 && g_live_sessions.load() != 0; i++) os::SleepThread(TimeSpan::FromMilliSeconds(10));

@@ -1,0 +1,17 @@
+diff --git a/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp b/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
+index 6103eddad..2ce276808 100644
+--- a/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
++++ b/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
+@@ -81,6 +81,12 @@ namespace ams::sf::hipc {
+                         /* Get client info. */
+                         R_ABORT_UNLESS(sm::mitm::AcknowledgeSession(out_fsrv->get(), out_client_info, m_service_name));
+                     }
++
++                    /* tailscale-nx: accept the next session on this server's port, for a caller that registers */
++                    /* it itself (on any manager) and so can reject it without failing OnNeedsToAccept, which aborts. */
++                    Result AcceptSessionHandle(os::NativeHandle *out) {
++                        R_RETURN(svc::AcceptSession(out, m_port_handle));
++                    }
+                     #endif
+             };
+         protected:

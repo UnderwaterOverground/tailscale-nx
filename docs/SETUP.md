@@ -205,6 +205,7 @@ All settings are optional. They take effect after a restart.
 | `update_check` | `on` | `off` stops checking GitHub for a newer release at boot (as does the overlay switch) |
 | `mitm` | `homebrew` | Which programs can reach the tailnet: `homebrew`, `off`, or `homebrew,sys-ftpd` (see below) |
 | `mitm_titles` | none | Title IDs of home-screen forwarders that aren't found automatically, up to 16 (see below) |
+| `mitm_bsd_s` | `on` | `off` stops serving homebrew that uses the system socket service (`bsd:s`) instead of the usual one, as sphaira and SwitchWave do. Those apps then can't reach tailnet devices. Try it only if system features misbehave with tailscale-nx on. |
 | `mitm_tls` | `on` | `off` stops passing homebrew's secure (HTTPS) connections through tailscale-nx. HTTPS to tailnet devices then fails, but everything else keeps working. Try it if an app's HTTPS stops working with tailscale-nx on. |
 | `overlay_budget_kb` | `320` | Memory for tailnet sockets, shared by all apps (128–384). Raise it only if apps report "no buffer space". |
 | `ca_cert` | none | Extra CA certificate (DER) for a self-signed headscale |
@@ -227,7 +228,7 @@ mitm_titles=01FF000000001000, 01FF000000002000
 The title ID is the one the forwarder was made with. The tool that made it
 shows it, and title managers such as DBI or Goldleaf list installed titles
 with their IDs; when a forwarder uses the tailnet, the log shows its ID
-("session from program ..."). List only forwarders, and restart after
+("serving program ..."). List only forwarders, and restart after
 changing it. The log shows which IDs were accepted. `mitm=off` turns all of
 this off.
 
@@ -235,8 +236,7 @@ this off.
 
 With `mitm=homebrew,sys-ftpd`, the sys-ftpd sysmodule is also reachable on
 the Switch's tailnet address or name, e.g. `ftp://nintendo-switch:5000`.
-This costs about 70 KB more memory, and tailscale-nx restarts sys-ftpd once
-at boot to take it over. FTP on the local network keeps working as before.
+tailscale-nx restarts sys-ftpd once at boot to take it over. FTP on the local network keeps working as before.
 
 sys-ftpd itself has two limits, with or without tailscale-nx:
 - **Speed:** about 11–14 Mbit/s on the local network and 5–7 Mbit/s over

@@ -92,7 +92,7 @@ overlay:
 	$(SW) make -C switch/overlay
 
 # Socket-virtualization suite as plain homebrew, through the sysmodule's
-# bsd:u MITM. Needs tools/echo-server.py running on the tailnet peer
+# bsd:u MITM (or bsd:s: put "bsds" first in MITM_PEER, e.g. "bsds 100.64.0.1"). Needs tools/echo-server.py running on the tailnet peer
 # (MITM_PEER, e.g. this Mac's `tailscale ip -4`).
 mitm-test:
 	$(SW) make -C switch/mitm-test
