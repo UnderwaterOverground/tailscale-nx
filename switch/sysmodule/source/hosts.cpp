@@ -85,17 +85,21 @@ namespace ams::hosts {
             for (const char *line = lines; *line;) {
                 const char *eol = std::strchr(line, '\n');
                 const size_t len = eol ? static_cast<size_t>(eol - line) : std::strlen(line);
+                // "ip name" or "ip name alias" (the engine decides which
+                // names get an alias: peers' first labels, not custom records).
                 const char *sp = static_cast<const char *>(std::memchr(line, ' ', len));
                 if (sp) {
-                    const size_t ip_len = static_cast<size_t>(sp - line), name_len = len - ip_len - 1;
+                    const size_t ip_len = static_cast<size_t>(sp - line), rest_len = len - ip_len - 1;
                     const char *name = sp + 1;
-                    const char *dot = static_cast<const char *>(std::memchr(name, '.', name_len));
-                    const size_t short_len = dot ? static_cast<size_t>(dot - name) : 0;
+                    const char *sp2 = static_cast<const char *>(std::memchr(name, ' ', rest_len));
+                    const size_t name_len = sp2 ? static_cast<size_t>(sp2 - name) : rest_len;
+                    const char *alias = sp2 ? sp2 + 1 : nullptr;
+                    const size_t alias_len = sp2 ? rest_len - name_len - 1 : 0;
                     if (ip_len <= 15 && ValidName(name, name_len)) {
                         char entry[600];
                         int m = util::SNPrintf(entry, sizeof entry, "%.*s %.*s", static_cast<int>(ip_len), line, static_cast<int>(name_len), name);
-                        if (short_len > 0 && ValidName(name, short_len)) {
-                            m += util::SNPrintf(entry + m, sizeof entry - m, " %.*s", static_cast<int>(short_len), name);
+                        if (alias && ValidName(alias, alias_len)) {
+                            m += util::SNPrintf(entry + m, sizeof entry - m, " %.*s", static_cast<int>(alias_len), alias);
                         }
                         m += util::SNPrintf(entry + m, sizeof entry - m, "\n");
                         if (n + m + sizeof EndMarker >= cap) break;  // block full: keep what fits

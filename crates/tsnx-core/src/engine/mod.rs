@@ -54,7 +54,8 @@ pub enum Event {
     Authorized,
     /// This node's tailnet addresses.
     Addresses(Vec<IpAddr>),
-    /// Peer table changed; current peer count.
+    /// Peer table (or the tailnet's custom DNS records) changed; current
+    /// peer count.
     Peers(usize),
     HomeDerp(u32),
     /// Our advertised direct endpoints changed.
@@ -182,6 +183,18 @@ pub struct Engine {
     file_sharing: bool,
     /// Use peers' subnet routes (like `tailscale up --accept-routes`).
     accept_routes: bool,
+    /// The tailnet's custom MagicDNS A records (`DNSConfig.ExtraRecords`):
+    /// name (no trailing dot) and address.
+    dns_records: Vec<(String, core::net::Ipv4Addr)>,
+}
+
+/// A hosts file line: an IPv4 address, a name, and optionally a second name
+/// for it (a peer's first label, as MagicDNS resolves it too).
+#[derive(Debug, PartialEq, Eq)]
+pub struct HostEntry<'a> {
+    pub ip: core::net::Ipv4Addr,
+    pub name: &'a str,
+    pub alias: Option<&'a str>,
 }
 
 /// How often buffers that grew for a burst are shrunk back.
@@ -238,6 +251,7 @@ impl Engine {
             self_tagged: false,
             file_sharing: false,
             accept_routes: false,
+            dns_records: Vec::new(),
         })
     }
 
@@ -249,26 +263,39 @@ impl Engine {
         self.events.pop_front()
     }
 
-    /// IPv4 address and MagicDNS name (no trailing dot) of every peer and of
-    /// this node, for name resolution outside the engine (e.g. a hosts file).
-    pub fn hosts(&self) -> Vec<(core::net::Ipv4Addr, &str)> {
+    /// IPv4 address and MagicDNS name (no trailing dot) of this node, every
+    /// peer, and the tailnet's custom A records, for name resolution outside
+    /// the engine (e.g. a hosts file). Node names carry their first label as
+    /// an alias (`nas.example.ts.net` is also `nas`); custom records are
+    /// exact names only, like in Tailscale's resolver, and one that repeats
+    /// a node's name is left out.
+    pub fn hosts(&self) -> Vec<HostEntry<'_>> {
         let v4 = |prefixes: &[Prefix]| {
             prefixes.iter().find_map(|p| match p.addr {
                 IpAddr::V4(a) if p.len == 32 => Some(a),
                 _ => None,
             })
         };
-        let mut out = Vec::new();
+        let mut nodes = Vec::new();
         let own: Vec<Prefix> = self.net.addresses().iter().map(|&addr| Prefix { addr, len: if addr.is_ipv4() { 32 } else { 128 } }).collect();
         if let Some(a) = v4(&own) {
-            out.push((a, self.self_name.trim_end_matches('.')));
+            nodes.push((a, self.self_name.trim_end_matches('.')));
         }
         for p in self.peers.values() {
             if let Some(a) = v4(&p.prefixes) {
-                out.push((a, p.name.trim_end_matches('.')));
+                nodes.push((a, p.name.trim_end_matches('.')));
             }
         }
-        out.retain(|(_, n)| !n.is_empty());
+        let mut out: Vec<HostEntry> = nodes
+            .into_iter()
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(ip, name)| HostEntry { ip, name, alias: name.split_once('.').map(|(short, _)| short).filter(|s| !s.is_empty()) })
+            .collect();
+        for (name, ip) in &self.dns_records {
+            if !out.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
+                out.push(HostEntry { ip: *ip, name, alias: None });
+            }
+        }
         out
     }
 
@@ -793,6 +820,20 @@ impl Engine {
             self.choose_home_derp();
         }
         let mut changed = false;
+        if let Some(dns) = &m.dns_config {
+            let records: Vec<(String, core::net::Ipv4Addr)> = dns
+                .extra_records
+                .iter()
+                .flatten()
+                .filter_map(|r| Some((r.name.trim_end_matches('.').into(), r.ipv4()?)))
+                .filter(|(n, _): &(String, _)| !n.is_empty())
+                .collect();
+            if records != self.dns_records {
+                log::info!("MagicDNS: {} custom A records", records.len());
+                self.dns_records = records;
+                changed = true;
+            }
+        }
         if let Some(peers) = &m.peers {
             let keep: Vec<i64> = peers.iter().map(|p| p.id).collect();
             let stale: Vec<i64> = self.peers.keys().copied().filter(|id| !keep.contains(id)).collect();
@@ -1128,6 +1169,41 @@ mod tests {
             tagged: false,
         };
         e.peers.insert(id, peer);
+    }
+
+    #[test]
+    fn hosts_include_custom_dns_records_without_aliases() {
+        let now = Instant::from_nanos(1_000_000_000);
+        let mut e = engine(now);
+        add_peer(&mut e, 7, "nas.tailnet.example.", None, magic::PathState::default());
+        e.peers.get_mut(&7).unwrap().prefixes.push(netmap::parse_prefix("100.64.0.10/32").unwrap());
+        let map = br#"{"DNSConfig": {"ExtraRecords": [
+            {"Name": "pub.nas.example", "Type": "A", "Value": "100.64.0.10"},
+            {"Name": "pub.box.example.", "Type": "A", "Value": "100.64.0.11"},
+            {"Name": "NAS.tailnet.example", "Type": "A", "Value": "100.64.0.9"},
+            {"Name": "v6.nas.example", "Type": "AAAA", "Value": "fd7a::3"}]}}"#;
+        e.apply_map(map).unwrap();
+        assert!(e.events.iter().any(|ev| matches!(ev, Event::Peers(1))));
+        let ip = |s: &str| s.parse().unwrap();
+        assert_eq!(
+            e.hosts(),
+            [
+                HostEntry { ip: ip("100.64.0.10"), name: "nas.tailnet.example", alias: Some("nas") },
+                HostEntry { ip: ip("100.64.0.10"), name: "pub.nas.example", alias: None },
+                HostEntry { ip: ip("100.64.0.11"), name: "pub.box.example", alias: None },
+            ]
+        );
+
+        // No DNSConfig: unchanged, and no event.
+        e.events.clear();
+        e.apply_map(br#"{"KeepAlive": true}"#).unwrap();
+        assert_eq!(e.hosts().len(), 3);
+        assert!(e.events.is_empty());
+
+        // Records removed.
+        e.apply_map(br#"{"DNSConfig": {"Resolvers": []}}"#).unwrap();
+        assert_eq!(e.hosts().len(), 1);
+        assert!(matches!(e.events.pop_front(), Some(Event::Peers(1))));
     }
 
     #[test]

@@ -15,8 +15,9 @@ extern "C" {
 
 namespace ams::hosts {
 
-    // Builds the managed block from the engine's current peers (call with
-    // the runtime lock held). Returns whether it changed, for Write().
+    // Builds the managed block from the engine's current peers and the
+    // tailnet's custom DNS records (call with the runtime lock held).
+    // Returns whether it changed, for Write().
     bool Collect(TsnxEngine *engine);
 
     // Rewrites the managed block with what Collect() built, without the

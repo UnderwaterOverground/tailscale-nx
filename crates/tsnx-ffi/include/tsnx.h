@@ -165,8 +165,10 @@ int32_t tsnx_net_udp_bind(TsnxEngine *e, uint16_t port);
 int32_t tsnx_net_udp_sendto(TsnxEngine *e, int32_t id, const uint8_t *data, size_t len, const TsnxAddr *dst);
 int32_t tsnx_net_udp_recvfrom(TsnxEngine *e, int32_t id, uint8_t *buf, size_t len, TsnxAddr *src);
 uint32_t tsnx_net_readiness(TsnxEngine *e, int32_t id);
-// Writes "a.b.c.d name\n" for this node and every peer (MagicDNS names, no
-// trailing dot), NUL-terminated and truncated to cap. Returns the full length.
+// Writes "a.b.c.d name [alias]\n" for this node, every peer (MagicDNS name
+// and its first label) and the tailnet's custom A records (name only); no
+// trailing dots. NUL-terminated, truncated to cap at a line boundary.
+// Returns the full length.
 size_t tsnx_engine_hosts(TsnxEngine *e, char *buf, size_t cap);
 // Peers we sent to in the last 45 s, most recent first: up to max of them
 // into out. Returns how many there are (can be more than max).
