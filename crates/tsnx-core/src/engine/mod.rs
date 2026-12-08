@@ -54,7 +54,8 @@ pub enum Event {
     Authorized,
     /// This node's tailnet addresses.
     Addresses(Vec<IpAddr>),
-    /// Peer table changed; current peer count.
+    /// Peer table changed (or the tailnet's own DNS records, which also
+    /// go in the hosts file); current peer count.
     Peers(usize),
     HomeDerp(u32),
     /// Our advertised direct endpoints changed.
@@ -182,6 +183,18 @@ pub struct Engine {
     file_sharing: bool,
     /// Use peers' subnet routes (like `tailscale up --accept-routes`).
     accept_routes: bool,
+    /// The tailnet's own A records (DNSConfig.ExtraRecords): name without
+    /// the trailing dot, and address.
+    dns_records: Vec<(String, core::net::Ipv4Addr)>,
+}
+
+/// A line of the hosts file: an IPv4 address, its name, and a short name for
+/// it if it has one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Host<'a> {
+    pub ip: core::net::Ipv4Addr,
+    pub name: &'a str,
+    pub short: Option<&'a str>,
 }
 
 /// How often buffers that grew for a burst are shrunk back.
@@ -238,6 +251,7 @@ impl Engine {
             self_tagged: false,
             file_sharing: false,
             accept_routes: false,
+            dns_records: Vec::new(),
         })
     }
 
@@ -249,26 +263,40 @@ impl Engine {
         self.events.pop_front()
     }
 
-    /// IPv4 address and MagicDNS name (no trailing dot) of every peer and of
-    /// this node, for name resolution outside the engine (e.g. a hosts file).
-    pub fn hosts(&self) -> Vec<(core::net::Ipv4Addr, &str)> {
+    /// Names and IPv4 addresses for name resolution outside the engine (a
+    /// hosts file), without trailing dots: this node and every peer by their
+    /// MagicDNS name, with its first label as the short name
+    /// (`nas.example.ts.net` and `nas`), then the tailnet's own A records by
+    /// their exact name only, as Tailscale resolves them. A record with a
+    /// node's name is left out: the node wins.
+    pub fn hosts(&self) -> Vec<Host<'_>> {
         let v4 = |prefixes: &[Prefix]| {
             prefixes.iter().find_map(|p| match p.addr {
                 IpAddr::V4(a) if p.len == 32 => Some(a),
                 _ => None,
             })
         };
+        fn node(ip: core::net::Ipv4Addr, name: &str) -> Host<'_> {
+            let name = name.trim_end_matches('.');
+            let short = name.split_once('.').map(|(first, _)| first).filter(|f| !f.is_empty());
+            Host { ip, name, short }
+        }
         let mut out = Vec::new();
         let own: Vec<Prefix> = self.net.addresses().iter().map(|&addr| Prefix { addr, len: if addr.is_ipv4() { 32 } else { 128 } }).collect();
         if let Some(a) = v4(&own) {
-            out.push((a, self.self_name.trim_end_matches('.')));
+            out.push(node(a, &self.self_name));
         }
         for p in self.peers.values() {
             if let Some(a) = v4(&p.prefixes) {
-                out.push((a, p.name.trim_end_matches('.')));
+                out.push(node(a, &p.name));
             }
         }
-        out.retain(|(_, n)| !n.is_empty());
+        out.retain(|h| !h.name.is_empty());
+        for (name, ip) in &self.dns_records {
+            if !out.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
+                out.push(Host { ip: *ip, name, short: None });
+            }
+        }
         out
     }
 
@@ -793,6 +821,21 @@ impl Engine {
             self.choose_home_derp();
         }
         let mut changed = false;
+        if let Some(dns) = &m.dns_config {
+            // A DNSConfig replaces the last one whole.
+            let mut records = Vec::new();
+            for r in dns.extra_records.iter().flatten() {
+                let name = r.name.trim_end_matches('.');
+                if let (false, Some(ip)) = (name.is_empty(), r.ipv4()) {
+                    records.push((String::from(name), ip));
+                }
+            }
+            if records != self.dns_records {
+                log::info!("MagicDNS: {} of the tailnet's own records", records.len());
+                self.dns_records = records;
+                changed = true;
+            }
+        }
         if let Some(peers) = &m.peers {
             let keep: Vec<i64> = peers.iter().map(|p| p.id).collect();
             let stale: Vec<i64> = self.peers.keys().copied().filter(|id| !keep.contains(id)).collect();
@@ -1128,6 +1171,38 @@ mod tests {
             tagged: false,
         };
         e.peers.insert(id, peer);
+    }
+
+    #[test]
+    fn hosts_have_the_tailnets_own_records_by_exact_name() {
+        let mut e = engine(Instant::from_nanos(1_000_000_000));
+        add_peer(&mut e, 7, "nas.example.ts.net.", None, magic::PathState::default());
+        e.peers.get_mut(&7).unwrap().prefixes.push(netmap::parse_prefix("100.64.0.10/32").unwrap());
+        let map = br#"{"DNSConfig": {"ExtraRecords": [
+            {"Name": "drive.nas.example.com.", "Type": "A", "Value": "100.64.0.10"},
+            {"Name": "NAS.example.ts.net", "Type": "A", "Value": "100.64.0.99"},
+            {"Name": "v6.nas.example.com", "Type": "AAAA", "Value": "fd7a::3"}]}}"#;
+        e.apply_map(map).unwrap();
+        assert!(e.events.iter().any(|ev| matches!(ev, Event::Peers(1))));
+        let ip = |s: &str| s.parse().unwrap();
+        assert_eq!(
+            e.hosts(),
+            [
+                Host { ip: ip("100.64.0.10"), name: "nas.example.ts.net", short: Some("nas") },
+                Host { ip: ip("100.64.0.10"), name: "drive.nas.example.com", short: None },
+            ]
+        );
+
+        // A map without DNSConfig leaves them, and says nothing.
+        e.events.clear();
+        e.apply_map(br#"{"KeepAlive": true}"#).unwrap();
+        assert_eq!(e.hosts().len(), 2);
+        assert!(e.events.is_empty());
+
+        // A DNSConfig without them removes them.
+        e.apply_map(br#"{"DNSConfig": {"Resolvers": []}}"#).unwrap();
+        assert_eq!(e.hosts().len(), 1);
+        assert!(e.events.iter().any(|ev| matches!(ev, Event::Peers(1))));
     }
 
     #[test]

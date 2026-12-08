@@ -1,6 +1,6 @@
 //! The parts of a MapResponse the engine uses, decoded straight from the
-//! JSON. Strings are borrowed from the message and everything else (packet
-//! filter, DNS config, user profiles, capabilities, ...) is skipped without
+//! JSON. Strings are borrowed from the message and everything else (DNS
+//! resolvers and domains, user profiles, capabilities, ...) is skipped without
 //! being materialized, which keeps both the code and the peak heap small
 //! compared with decoding the full control protocol schema.
 //!
@@ -37,6 +37,39 @@ pub struct MapResponse<'a> {
     /// Named, incremental access rules (newer servers).
     #[serde(default)]
     pub packet_filters: Option<BTreeMap<alloc::string::String, Option<Vec<super::filter::WireRule>>>>,
+    /// DNS settings: None = unchanged, otherwise the whole new config.
+    #[serde(rename = "DNSConfig", borrow, default)]
+    pub dns_config: Option<DnsConfig<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsConfig<'a> {
+    /// The tailnet's own records (headscale's `extra_records`).
+    #[serde(borrow, default)]
+    pub extra_records: Option<Vec<DnsRecord<'a>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsRecord<'a> {
+    #[serde(borrow, default)]
+    pub name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    r#type: Cow<'a, str>,
+    #[serde(borrow, default)]
+    value: Cow<'a, str>,
+}
+
+impl DnsRecord<'_> {
+    /// The address of an A record. Tailscale treats an empty type as A or
+    /// AAAA, by the value.
+    pub fn ipv4(&self) -> Option<core::net::Ipv4Addr> {
+        match self.r#type.as_ref() {
+            "" | "A" => self.value.parse().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -333,7 +366,13 @@ mod tests {
         "PeersRemoved": [3],
         "PeersChangedPatch": [{"NodeID": 7, "DERPRegion": 900, "Endpoints": ["203.0.113.9:1"]}],
         "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
-        "DNSConfig": {"Resolvers": [{"Addr": "1.1.1.1"}]},
+        "DNSConfig": {"Resolvers": [{"Addr": "1.1.1.1"}], "Domains": ["ts.net"], "ExtraRecords": [
+            {"Name": "drive.nas.example.com.", "Type": "A", "Value": "100.64.0.7"},
+            {"Name": "v6.nas.example.com", "Type": "AAAA", "Value": "fd7a:115c:a1e0::7"},
+            {"Name": "untyped.nas.example.com", "Value": "100.64.0.8"},
+            {"Name": "untyped6.nas.example.com", "Value": "fd7a:115c:a1e0::8"},
+            {"Name": "txt.nas.example.com", "Type": "TXT", "Value": "100.64.0.9"},
+            {"Name": "bad.nas.example.com", "Type": "A", "Value": "not an address"}]},
         "UserProfiles": [{"ID": 1, "LoginName": "a@b"}]
     }"#;
 
@@ -371,6 +410,18 @@ mod tests {
         assert_eq!((patch.node_id, patch.derp_region), (7, Some(900)));
         assert_eq!(patch.endpoints(), Some(alloc::vec!["203.0.113.9:1".parse().unwrap()]));
         assert!(patch.key().is_none());
+
+        let records = m.dns_config.as_ref().unwrap().extra_records.as_ref().unwrap();
+        let a: Vec<_> = records.iter().filter_map(|r| Some((r.name.as_ref(), r.ipv4()?))).collect();
+        assert_eq!(a, [("drive.nas.example.com.", "100.64.0.7".parse().unwrap()), ("untyped.nas.example.com", "100.64.0.8".parse().unwrap())]);
+    }
+
+    #[test]
+    fn dns_config_missing_or_null_is_unchanged() {
+        assert!(parse(br#"{"KeepAlive": true}"#).unwrap().dns_config.is_none());
+        assert!(parse(br#"{"DNSConfig": null}"#).unwrap().dns_config.is_none());
+        // Present without records: the records are gone.
+        assert!(parse(br#"{"DNSConfig": {"ExtraRecords": null}}"#).unwrap().dns_config.unwrap().extra_records.is_none());
     }
 
     #[test]

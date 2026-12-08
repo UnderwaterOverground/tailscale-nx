@@ -77,8 +77,9 @@ namespace ams::hosts {
             return true;
         }
 
-        // Builds the managed block from "ip name\n" lines. Returns its length
-        // (0: no valid entries).
+        // Builds the managed block from "ip name\n" and "ip name short\n"
+        // lines (tsnx_engine_hosts: the engine decides which names have a
+        // short one). Returns its length (0: no valid entries).
         size_t BuildBlock(const char *lines, char *out, size_t cap, int *count) {
             size_t n = util::SNPrintf(out, cap, "%s", BeginMarker);
             *count = 0;
@@ -87,15 +88,17 @@ namespace ams::hosts {
                 const size_t len = eol ? static_cast<size_t>(eol - line) : std::strlen(line);
                 const char *sp = static_cast<const char *>(std::memchr(line, ' ', len));
                 if (sp) {
-                    const size_t ip_len = static_cast<size_t>(sp - line), name_len = len - ip_len - 1;
+                    const size_t ip_len = static_cast<size_t>(sp - line), rest = len - ip_len - 1;
                     const char *name = sp + 1;
-                    const char *dot = static_cast<const char *>(std::memchr(name, '.', name_len));
-                    const size_t short_len = dot ? static_cast<size_t>(dot - name) : 0;
+                    const char *sp2 = static_cast<const char *>(std::memchr(name, ' ', rest));
+                    const size_t name_len = sp2 ? static_cast<size_t>(sp2 - name) : rest;
+                    const char *short_name = sp2 ? sp2 + 1 : nullptr;
+                    const size_t short_len = sp2 ? rest - name_len - 1 : 0;
                     if (ip_len <= 15 && ValidName(name, name_len)) {
                         char entry[600];
                         int m = util::SNPrintf(entry, sizeof entry, "%.*s %.*s", static_cast<int>(ip_len), line, static_cast<int>(name_len), name);
-                        if (short_len > 0 && ValidName(name, short_len)) {
-                            m += util::SNPrintf(entry + m, sizeof entry - m, " %.*s", static_cast<int>(short_len), name);
+                        if (short_name && ValidName(short_name, short_len)) {
+                            m += util::SNPrintf(entry + m, sizeof entry - m, " %.*s", static_cast<int>(short_len), short_name);
                         }
                         m += util::SNPrintf(entry + m, sizeof entry - m, "\n");
                         if (n + m + sizeof EndMarker >= cap) break;  // block full: keep what fits

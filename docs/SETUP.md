@@ -100,6 +100,8 @@ Until either happens, the Switch can't reach the tailnet.
 - **MagicDNS:** tailnet names are written into the hosts file Atmosphère is
   using (`atmosphere/hosts/emummc.txt`, `sysmmc.txt` or `default.txt`). They
   update when your tailnet changes.
+  - Your tailnet's own DNS records (A records, such as headscale's
+    `extra_records`) are added too, by their exact name.
   - Atmosphère's Nintendo blocking is left alone, and names containing
     "nintendo" are never added.
   - If there's no hosts file, MagicDNS stays off. tailscale-nx never creates

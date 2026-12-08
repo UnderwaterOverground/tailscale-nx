@@ -513,11 +513,15 @@ pub unsafe extern "C" fn tsnx_engine_node_key(e: *mut TsnxEngine, out: *mut u8) 
 pub unsafe extern "C" fn tsnx_engine_hosts(e: *mut TsnxEngine, buf: *mut c_char, cap: usize) -> usize {
     use core::fmt::Write;
     let mut s = String::new();
-    for (ip, name) in (*e).engine.hosts() {
-        let _ = writeln!(s, "{ip} {name}");
+    for h in (*e).engine.hosts() {
+        let _ = match h.short {
+            Some(short) => writeln!(s, "{} {} {short}", h.ip, h.name),
+            None => writeln!(s, "{} {}", h.ip, h.name),
+        };
     }
     if !buf.is_null() && cap > 0 {
-        let n = s.len().min(cap - 1);
+        // Whole lines only: a name cut short would still look like a name.
+        let n = if s.len() < cap { s.len() } else { s.as_bytes()[..cap - 1].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) };
         core::ptr::copy_nonoverlapping(s.as_ptr(), buf.cast::<u8>(), n);
         *buf.add(n) = 0;
     }
