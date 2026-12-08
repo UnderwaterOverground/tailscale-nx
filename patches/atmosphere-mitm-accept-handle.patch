@@ -1,0 +1,18 @@
+diff --git a/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp b/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
+index 6103edda..0c05d11b 100644
+--- a/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
++++ b/libraries/libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp
+@@ -81,6 +81,13 @@ namespace ams::sf::hipc {
+                         /* Get client info. */
+                         R_ABORT_UNLESS(sm::mitm::AcknowledgeSession(out_fsrv->get(), out_client_info, m_service_name));
+                     }
++
++                    /* tailscale-nx: take the acknowledged session off the port, for a caller that registers it itself, */
++                    /* possibly with another manager, and closes it if that fails (OnNeedsToAccept failing aborts). */
++                    Result AcceptMitmSessionHandle(os::NativeHandle *out) {
++                        AMS_ABORT_UNLESS(m_is_mitm_server);
++                        R_RETURN(svc::AcceptSession(out, m_port_handle));
++                    }
+                     #endif
+             };
+         protected:

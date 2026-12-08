@@ -10,7 +10,11 @@
 //
 // binds a TCP socket to <local port> on any address, connects to ip:port
 // and holds the connection 5 s: the peer (`nc -lv <port>`) shows the port
-// it came from, which should be <local port>.
+// it came from, which should be <local port>. Ports below 1024 need bsd:s.
+//
+// "bsds" before any of these opens the system's socket service (bsd:s)
+// instead of bsd:u, as apps using libnx's BsdServiceType_System or _Auto
+// do, so the same tests go through the sysmodule's bsd:s MITM.
 //
 //   nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]
 //
@@ -275,9 +279,19 @@ static int low_port(const char *ip, int port, int local_port) {
 }
 
 int main(int argc, char **argv) {
-    socketInitializeDefault();
+    const bool bsds = argc >= 2 && strcmp(argv[1], "bsds") == 0;
+    if (bsds) {
+        SocketInitConfig conf = *socketGetDefaultInitConfig();
+        conf.bsd_service_type = BsdServiceType_System;
+        if (R_FAILED(socketInitialize(&conf))) return 2;  // no sockets, so no nxlink output either
+        argv[1] = argv[0];  // drop "bsds"
+        argv++;
+        argc--;
+    } else {
+        socketInitializeDefault();
+    }
     nxlinkStdio();
-    printf("tailscale-nx MITM test\n");
+    printf("tailscale-nx MITM test (%s)\n", bsds ? "bsd:s" : "bsd:u");
     int rc = 2;
     if (argc >= 5 && strcmp(argv[1], "lowport") == 0) {
         rc = low_port(argv[2], atoi(argv[3]), atoi(argv[4]));
@@ -299,8 +313,8 @@ int main(int argc, char **argv) {
     } else if (argc >= 2) {
         rc = vsock_test_main(argc, argv);
     } else {
-        printf("usage: nxlink -s mitm-test.nro <tailnet peer ip> [<ip:port>]\n"
-               "       nxlink -s mitm-test.nro lowport <ip> <port> <local port>\n"
+        printf("usage: nxlink -s mitm-test.nro [bsds] <tailnet peer ip> [<ip:port>]\n"
+               "       nxlink -s mitm-test.nro [bsds] lowport <ip> <port> <local port>\n"
                "       nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]\n"
                "       nxlink -s mitm-test.nro tlshold <ip:port> <n> <seconds>\n");
     }

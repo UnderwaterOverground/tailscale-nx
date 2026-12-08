@@ -1,7 +1,7 @@
-// bsd:u MITM: homebrew sockets that talk to tailnet addresses (100.64/10,
-// fd7a:115c:a1e0::/48) are served by the tsnx engine's overlay sockets via the
-// portable socket-virtualization layer (native/vsock); everything else is
-// forwarded to the real bsd:u untouched.
+// bsd:u and bsd:s MITM: homebrew sockets that talk to tailnet addresses
+// (100.64/10, fd7a:115c:a1e0::/48) are served by the tsnx engine's overlay
+// sockets via the portable socket-virtualization layer (native/vsock);
+// everything else is forwarded to the real service untouched.
 #pragma once
 
 #include <stratosphere.hpp>
@@ -21,10 +21,9 @@ namespace ams::bsd_mitm {
     // Returns false, after logging why, if it cannot run safely.
     //
     // `sys_ftpd`: also serve sys-ftpd (a sysmodule, so not covered by the
-    // homebrew scope), making it reachable on the tailnet. It talks to bsd:s,
-    // which every system service shares, so that MITM gets its own threads
-    // and matches sys-ftpd alone; sys-ftpd is restarted so its sessions,
-    // opened at boot before us, come through the MITM.
+    // homebrew scope), making it reachable on the tailnet. It talks to bsd:s
+    // and is restarted so its sessions, opened at boot before us, come
+    // through the MITM.
     //
     // `titles`: config.ini's mitm_titles, program IDs (16 hex digits, 0x
     // optional, comma or space separated) served like homebrew. Home-screen
@@ -36,7 +35,12 @@ namespace ams::bsd_mitm {
     //
     // `tls`: also serve homebrew's ssl sessions, so TLS works on tunnel
     // connections (config.ini's mitm_tls, on unless "off").
-    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls);
+    //
+    // `bsd_s`: also serve homebrew that opens bsd:s rather than bsd:u
+    // (libnx's BsdServiceType_System or _Auto; config.ini's mitm_bsd_s, on
+    // unless "off"). Every system service opens bsd:s, so its server has
+    // threads of its own that only accept (see bsd_mitm.cpp).
+    bool Start(::tsnx::Runtime &rt, Scope scope, bool sys_ftpd, const char *titles, bool tls, bool bsd_s);
 
     // Cores for the engine loop and the threads serving homebrew's socket
     // calls: core 2 first. Core 3, where sysmodules run, also runs the
@@ -51,7 +55,7 @@ namespace ams::bsd_mitm {
     // exits: sm asks the MITM owner about every new bsd:u session and aborts
     // (freezing the console) if the owner is gone. For the same reason the
     // overlay must not kill us (toolbox.json: requires_reboot). Covers bsd:s
-    // too when sys-ftpd is served. Best effort, for the crash handler.
+    // and ssl too. Best effort, for the crash handler.
     void UninstallForExit();
 
     // ---- a deliberate stop (tsnx:ctl Stop) ----------------------------------

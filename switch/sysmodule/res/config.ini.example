@@ -10,8 +10,12 @@ control_url=https://controlplane.tailscale.com
 hostname=nintendo-switch
 # Which programs' sockets can reach the tailnet: homebrew (default), off, or
 # homebrew,sys-ftpd to also serve sys-ftpd on the console's tailnet address
-# (restarts sys-ftpd once at boot; about 70 KB more memory).
+# (restarts sys-ftpd once at boot; about 50 KB more memory).
 # mitm=homebrew
+# Homebrew that uses the system's socket service (bsd:s), such as sphaira and
+# SwitchWave, can reach the tailnet too. off leaves that service alone (those
+# apps then can't); try it only if system features misbehave with it on.
+# mitm_bsd_s=on
 # Home-screen forwarders are served automatically when their title ID doesn't
 # start with 01 (most don't). List any that do (16 hex digits, up to 16,
 # comma or space separated) to let them reach the tailnet too. The tool that

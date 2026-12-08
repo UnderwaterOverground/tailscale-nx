@@ -205,6 +205,7 @@ All settings are optional. They take effect after a restart.
 | `update_check` | `on` | `off` stops checking GitHub for a newer release at boot (as does the overlay switch) |
 | `mitm` | `homebrew` | Which programs can reach the tailnet: `homebrew`, `off`, or `homebrew,sys-ftpd` (see below) |
 | `mitm_titles` | none | Title IDs of home-screen forwarders that aren't found automatically, up to 16 (see below) |
+| `mitm_bsd_s` | `on` | `off` stops serving homebrew that uses the system's socket service rather than the usual one, as sphaira and SwitchWave do; those apps then can't reach the tailnet. Try it only if system features misbehave with tailscale-nx on. |
 | `mitm_tls` | `on` | `off` stops passing homebrew's secure (HTTPS) connections through tailscale-nx. HTTPS to tailnet devices then fails, but everything else keeps working. Try it if an app's HTTPS stops working with tailscale-nx on. |
 | `overlay_budget_kb` | `320` | Memory for tailnet sockets, shared by all apps (128–384). Raise it only if apps report "no buffer space". |
 | `ca_cert` | none | Extra CA certificate (DER) for a self-signed headscale |
@@ -235,7 +236,7 @@ this off.
 
 With `mitm=homebrew,sys-ftpd`, the sys-ftpd sysmodule is also reachable on
 the Switch's tailnet address or name, e.g. `ftp://nintendo-switch:5000`.
-This costs about 70 KB more memory, and tailscale-nx restarts sys-ftpd once
+This costs about 50 KB more memory, and tailscale-nx restarts sys-ftpd once
 at boot to take it over. FTP on the local network keeps working as before.
 
 sys-ftpd itself has two limits, with or without tailscale-nx:
