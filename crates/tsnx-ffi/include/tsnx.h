@@ -156,6 +156,9 @@ uint64_t tsnx_engine_next_deadline(TsnxEngine *e);
 #define TSNX_HUP 4u
 
 int32_t tsnx_net_tcp_connect(TsnxEngine *e, const TsnxAddr *dst);
+// The same from local_port, the port the socket was bound to (0: any).
+// TSNX_EADDRINUSE if that port already has a connection to dst.
+int32_t tsnx_net_tcp_connect_from(TsnxEngine *e, uint16_t local_port, const TsnxAddr *dst);
 int32_t tsnx_net_tcp_listen(TsnxEngine *e, uint16_t port, uint32_t backlog);
 int32_t tsnx_net_tcp_accept(TsnxEngine *e, int32_t id, TsnxAddr *peer);
 int32_t tsnx_net_send(TsnxEngine *e, int32_t id, const uint8_t *data, size_t len);

@@ -6,6 +6,12 @@
 //
 // The peer needs TCP+UDP echo on port 7 (tools/echo-server.py).
 //
+//   nxlink -s mitm-test.nro lowport <ip> <port> <local port>
+//
+// binds a TCP socket to <local port> on any address, connects to ip:port
+// and holds the connection 5 s: the peer (`nc -lv <port>`) shows the port
+// it came from, which should be <local port>.
+//
 //   nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]
 //
 // instead does an HTTPS GET through the console's ssl service at each
@@ -22,6 +28,7 @@
 // every one of the sysmodule's ssl threads waits on a read, a new session
 // waits for one to come free.
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -238,12 +245,43 @@ static int tls_hold(const char *target, int n, int secs) {
     return rc;
 }
 
+// Connects to ip:port from local_port, the way an NFS client with a
+// reserved port does: bind to any address first, then connect.
+static int low_port(const char *ip, int port, int local_port) {
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_port = htons(local_port)};
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = htons(port)};
+    if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1) {
+        printf("FAIL lowport: bad address %s\n", ip);
+        return 1;
+    }
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int rc = 1;
+    if (fd < 0) {
+        printf("FAIL lowport: socket: %s\n", strerror(errno));
+    } else if (bind(fd, (struct sockaddr *)&local, sizeof local) != 0) {
+        printf("FAIL lowport: bind to port %d: %s\n", local_port, strerror(errno));
+    } else if (connect(fd, (struct sockaddr *)&peer, sizeof peer) != 0) {
+        printf("FAIL lowport: connect: %s\n", strerror(errno));
+    } else {
+        struct sockaddr_in self = {0};
+        socklen_t len = sizeof self;
+        getsockname(fd, (struct sockaddr *)&self, &len);
+        rc = ntohs(self.sin_port) == local_port ? 0 : 1;
+        printf("%s lowport: connected from port %d (bound %d); the peer should show the same\n", rc ? "FAIL" : "PASS", ntohs(self.sin_port), local_port);
+        svcSleepThread(5000000000ULL);
+    }
+    if (fd >= 0) close(fd);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     socketInitializeDefault();
     nxlinkStdio();
     printf("tailscale-nx MITM test\n");
     int rc = 2;
-    if (argc >= 5 && strcmp(argv[1], "tlshold") == 0) {
+    if (argc >= 5 && strcmp(argv[1], "lowport") == 0) {
+        rc = low_port(argv[2], atoi(argv[3]), atoi(argv[4]));
+    } else if (argc >= 5 && strcmp(argv[1], "tlshold") == 0) {
         if (R_FAILED(sslInitialize(4))) {
             printf("FAIL tlshold: no ssl service\n");
         } else {
@@ -262,6 +300,7 @@ int main(int argc, char **argv) {
         rc = vsock_test_main(argc, argv);
     } else {
         printf("usage: nxlink -s mitm-test.nro <tailnet peer ip> [<ip:port>]\n"
+               "       nxlink -s mitm-test.nro lowport <ip> <port> <local port>\n"
                "       nxlink -s mitm-test.nro tls <ip:port> [<ip:port> ...]\n"
                "       nxlink -s mitm-test.nro tlshold <ip:port> <n> <seconds>\n");
     }
