@@ -493,12 +493,21 @@ namespace ams {
             ::tsnx::VSock::SetLocalNet(ntohl(ip), len);
         }
 
-        // The network clock if synced, else the user clock.
+        // The network clock if synced, else the user clock. The time service
+        // has room for only so many clients' clocks, and a new homebrew app
+        // can't start without them (libnx fails with 2345-0038), so the
+        // clocks are opened only while reading, never held.
         u64 ConsoleUnixTime() {
+            if (const Result rc = timeInitialize(); R_FAILED(rc)) {
+                Log("time service: 0x%x (clock from server)", rc.GetValue());
+                return 0;
+            }
             u64 t = 0;
-            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_NetworkSystemClock, &t)) && t > static_cast<u64>(TSNX_BUILD_UNIX)) return t;
-            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, &t))) return t;
-            return 0;
+            if (R_FAILED(timeGetCurrentTime(TimeType_NetworkSystemClock, &t)) || t <= static_cast<u64>(TSNX_BUILD_UNIX)) {
+                if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &t))) t = 0;
+            }
+            timeExit();
+            return t;
         }
 
         // ---- update check --------------------------------------------------
@@ -1043,7 +1052,6 @@ namespace ams {
             Log("nifmInitialize failed: 0x%x", rc.GetValue());
             return;
         }
-        if (Result rc = timeInitialize(); R_FAILED(rc)) Log("timeInitialize failed: 0x%x (clock from server)", rc.GetValue());
         if (Result rc = bsdInitialize(&BsdConfig, SocketConfig.num_bsd_sessions, SocketConfig.bsd_service_type); R_FAILED(rc)) {
             Log("bsdInitialize failed: 0x%x", rc.GetValue());
             return;
