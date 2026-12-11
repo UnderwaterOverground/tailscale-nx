@@ -141,8 +141,13 @@ all the settings, sys-ftpd and more.
 ## Using it with Moonlight
 
 Add your PC in Moonlight by its tailnet name (e.g. `gaming-pc`) or its
-`100.x` address. At home, Moonlight may find the PC on your local network
-and use that instead, which is fine. Away from home, it uses the tailnet.
+`100.x` address, typed in. Don't pick it from the PCs Moonlight finds on
+your network: one picked there is saved with only your home addresses, so
+away from home Moonlight never tries the tailnet and shows the PC as
+unavailable (the overlay's **Connections** page says "None"). If that's how
+you added it, remove the PC in Moonlight and add it again by typing its
+name or address. At home, Moonlight may still use your local network,
+which is fine.
 
 Streams are smoothest over a direct connection. While streaming, open the
 overlay's **Connections** page: "Direct" is best, and "via" a city means the
