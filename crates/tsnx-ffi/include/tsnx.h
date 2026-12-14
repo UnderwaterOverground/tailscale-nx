@@ -187,6 +187,9 @@ size_t tsnx_engine_active_peers(TsnxEngine *e, TsnxActivePeer *out, size_t max);
 void tsnx_engine_node_key(TsnxEngine *e, uint8_t out[32]);
 // Bytes of overlay socket buffers in use (TCP buffers, queued datagrams).
 size_t tsnx_net_buffer_usage(TsnxEngine *e);
+// Tailnet TCP sockets: those apps hold, and the closed ones still saying
+// goodbye with the bytes of buffers they keep until they're done.
+void tsnx_net_tcp_stats(TsnxEngine *e, size_t *open, size_t *closing, size_t *closing_bytes);
 // Most bytes of overlay socket buffers allowed at once (new TCP connections
 // get smaller buffers as it fills; past it they fail with TSNX_ENOBUFS).
 void tsnx_net_set_budget(TsnxEngine *e, size_t bytes);

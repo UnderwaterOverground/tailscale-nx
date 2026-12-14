@@ -543,6 +543,16 @@ pub unsafe extern "C" fn tsnx_net_buffer_usage(e: *mut TsnxEngine) -> usize {
     (*e).engine.net().buffer_usage()
 }
 
+/// Tailnet TCP sockets: those apps hold, and the closed ones still saying
+/// goodbye with the bytes of buffers they keep until they're done.
+#[no_mangle]
+pub unsafe extern "C" fn tsnx_net_tcp_stats(e: *mut TsnxEngine, open: *mut usize, closing: *mut usize, closing_bytes: *mut usize) {
+    let s = (*e).engine.net().tcp_stats();
+    *open = s.open;
+    *closing = s.closing;
+    *closing_bytes = s.closing_bytes;
+}
+
 /// Sets the overlay socket buffer budget (bytes; see Netstack::set_budget).
 #[no_mangle]
 pub unsafe extern "C" fn tsnx_net_set_budget(e: *mut TsnxEngine, bytes: usize) {
