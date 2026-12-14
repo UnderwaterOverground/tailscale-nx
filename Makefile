@@ -15,11 +15,25 @@ else
   SW := docker run --rm -v "$(CURDIR)":/src -v tsnx-cargo-registry:/opt/cargo/registry -e CARGO_TARGET_DIR=/src/target/switch -w /src $(DOCKER_IMAGE)
 endif
 
-.PHONY: drop-test publish release overlay mitm-test nxlink-mitm-test speedtest nxlink-speedtest all host-test host-c e2e sysmodule libstratosphere docker-image rust-switch nro nxlink clean
+.PHONY: smoltcp drop-test publish release overlay mitm-test nxlink-mitm-test speedtest nxlink-speedtest all host-test host-c e2e sysmodule libstratosphere docker-image rust-switch nro nxlink clean
 
 all: host-test nro
 
-host-test: drop-test
+# smoltcp is built from the submodule (see [patch.crates-io] in Cargo.toml)
+# with patches/smoltcp-*.patch applied: everything that runs cargo needs
+# this first. A tree the patches are applied to is left alone, so nothing is
+# rebuilt; a clean one is patched. One with other changes (an older version
+# of the patches, or edits of yours) stops the build: nothing is discarded.
+SMOLTCP_PATCHES := $(sort $(wildcard patches/smoltcp-*.patch))
+smoltcp:
+	@test -f third_party/smoltcp/Cargo.toml || git submodule update --init third_party/smoltcp
+	@cat $(SMOLTCP_PATCHES) | git -C third_party/smoltcp apply --reverse --check 2>/dev/null || { \
+	  git -C third_party/smoltcp diff --quiet || { echo "smoltcp: third_party/smoltcp has changes that are not patches/smoltcp-*.patch."; \
+	    echo "  Keep them: git -C third_party/smoltcp diff > patches/smoltcp-grow-buffers.patch"; \
+	    echo "  Drop them: git -C third_party/smoltcp checkout -- ."; exit 1; }; \
+	  cat $(SMOLTCP_PATCHES) | git -C third_party/smoltcp apply && echo "smoltcp: patched"; }
+
+host-test: drop-test smoltcp
 	cargo test --workspace
 
 # Taildrop's file saving (native/driver/tsnx_drop.c) on a temporary folder.
@@ -30,7 +44,7 @@ drop-test:
 	target/drop-test
 
 # Local tailnet end-to-end tests (headscale + stock tailscaled in Docker).
-e2e:
+e2e: smoltcp
 	e2e/setup.sh
 	e2e/run-tests.sh
 
@@ -39,7 +53,7 @@ HOST_C_SRCS := native/host/main.c native/driver/tsnx_driver.c native/driver/tsnx
 	native/driver/tsnx_update.c
 host-c: target/tsnx-c
 
-target/tsnx-c: $(HOST_C_SRCS) native/driver/*.h crates/tsnx-ffi/include/tsnx.h FORCE
+target/tsnx-c: $(HOST_C_SRCS) native/driver/*.h crates/tsnx-ffi/include/tsnx.h FORCE smoltcp
 	cargo build -p tsnx-ffi
 	$(CC) -O1 -g -Wall -Wextra -DTSNX_BUILD_UNIX=$(BUILD_UNIX) -o $@ $(HOST_C_SRCS) -Icrates/tsnx-ffi/include -Inative/driver \
 		target/debug/libtsnx_ffi.a -framework CoreFoundation -framework Security
@@ -49,7 +63,7 @@ FORCE:
 docker-image:
 	docker build -t $(DOCKER_IMAGE) docker
 
-rust-switch:
+rust-switch: smoltcp
 	$(SW) cargo build -p tsnx-ffi $(RUST_SWITCH_FLAGS)
 
 nro: rust-switch
@@ -124,7 +138,7 @@ target/nxlink:
 	rm -rf target/switch-tools && git clone -q --depth 1 https://github.com/switchbrew/switch-tools.git target/switch-tools
 	$(CC) -O2 -o $@ target/switch-tools/src/nxlink.c -lz
 
-clean:
+clean: smoltcp
 	cargo clean
 	$(SW) make -C switch/app TSNX_BUILD_UNIX=$(BUILD_UNIX) clean
 
@@ -136,7 +150,7 @@ VSOCK_INC := -Icrates/tsnx-ffi/include -Inative/driver -Inative/runtime -Inative
 .PHONY: interpose
 interpose: target/libtsnx_interpose.dylib target/vsock-test
 
-target/libtsnx_interpose.dylib: $(VSOCK_SRCS) $(VSOCK_C_SRCS) native/*/*.h* FORCE
+target/libtsnx_interpose.dylib: $(VSOCK_SRCS) $(VSOCK_C_SRCS) native/*/*.h* FORCE smoltcp
 	cargo build -p tsnx-ffi
 	$(CC) -c -O1 -g -Wall $(VSOCK_INC) native/driver/tsnx_driver.c -o target/tsnx_driver.o
 	$(CC) -c -O1 -g -Wall -DTSNX_BUILD_UNIX=$(BUILD_UNIX) $(VSOCK_INC) native/driver/tsnx_app.c -o target/tsnx_app.o

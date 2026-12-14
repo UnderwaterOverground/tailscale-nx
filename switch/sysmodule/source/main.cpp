@@ -1275,9 +1275,12 @@ namespace ams {
                 last_heap_log = now;
                 size_t cur = 0, peak = 0;
                 tsnx_heap_stats(&cur, &peak);
-                Log("heap: rust %zu KB (peak %zu), all %zu KB (peak %zu, largest free %zu) of %zu KB; overlay buffers %zu KB", cur / 1024,
-                    peak / 1024, (MallocBufferSize - std::min(heap_free, MallocBufferSize)) / 1024, heap_all_peak / 1024,
-                    init::GetAllocator()->GetAllocatableSize() / 1024, MallocBufferSize / 1024, tsnx_net_buffer_usage(engine) / 1024);
+                size_t tcp_open = 0, tcp_closing = 0, tcp_closing_bytes = 0;
+                tsnx_net_tcp_stats(engine, &tcp_open, &tcp_closing, &tcp_closing_bytes);
+                Log("heap: rust %zu KB (peak %zu), all %zu KB (peak %zu, largest free %zu) of %zu KB; overlay buffers %zu KB (tcp: %zu open, %zu closing with %zu KB)",
+                    cur / 1024, peak / 1024, (MallocBufferSize - std::min(heap_free, MallocBufferSize)) / 1024, heap_all_peak / 1024,
+                    init::GetAllocator()->GetAllocatableSize() / 1024, MallocBufferSize / 1024, tsnx_net_buffer_usage(engine) / 1024, tcp_open,
+                    tcp_closing, tcp_closing_bytes / 1024);
                 char classes[200];
                 tsnx_heap_classes(classes, sizeof classes);
                 Log("heap by size (KB/allocs): %s", classes);

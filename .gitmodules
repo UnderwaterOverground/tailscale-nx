@@ -4,3 +4,6 @@
 [submodule "third_party/libtesla"]
 	path = third_party/libtesla
 	url = https://github.com/WerWolv/libtesla.git
+[submodule "third_party/smoltcp"]
+	path = third_party/smoltcp
+	url = https://github.com/smoltcp-rs/smoltcp.git
