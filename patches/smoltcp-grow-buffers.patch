@@ -1,0 +1,253 @@
+diff --git a/src/socket/tcp.rs b/src/socket/tcp.rs
+index 7226f8f..1d4f90f 100644
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -3,6 +3,7 @@
+ // Consult RFC 7414 when implementing a new feature.
+ 
+ use core::fmt::Display;
++use managed::ManagedSlice;
+ #[cfg(feature = "async")]
+ use core::task::Waker;
+ use core::{fmt, mem};
+@@ -173,6 +174,8 @@ struct RttEstimator {
+     timestamp: Option<(Instant, TcpSeqNumber)>,
+     max_seq_sent: Option<TcpSeqNumber>,
+     rto_count: u8,
++    /// The shortest RTT measured, in milliseconds.
++    min_rtt: Option<u32>,
+ }
+ 
+ impl Default for RttEstimator {
+@@ -185,6 +188,7 @@ impl Default for RttEstimator {
+             timestamp: None,
+             max_seq_sent: None,
+             rto_count: 0,
++            min_rtt: None,
+         }
+     }
+ }
+@@ -200,6 +204,7 @@ impl RttEstimator {
+     }
+ 
+     fn sample(&mut self, new_rtt: u32) {
++        self.min_rtt = Some(self.min_rtt.map_or(new_rtt, |min| min.min(new_rtt)));
+         if self.have_measurement {
+             // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
+             let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
+@@ -503,6 +508,8 @@ pub struct Socket<'a> {
+     /// The sending window scaling factor advertised to remotes which support RFC 1323.
+     /// It is zero if the window <= 64KiB and/or the remote does not support it.
+     remote_win_shift: u8,
++    /// The receive buffer may grow to this many octets (see `set_rx_capacity_max`).
++    rx_capacity_max: usize,
+     /// The remote window size, relative to local_seq_no
+     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
+     remote_win_len: usize,
+@@ -584,8 +591,6 @@ impl<'a> Socket<'a> {
+         if rx_capacity > (1 << 30) {
+             panic!("receiving buffer too large, cannot exceed 1 GiB")
+         }
+-        let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_capacity.leading_zeros() as usize;
+-
+         Socket {
+             state: State::Closed,
+             timer: Timer::new(),
+@@ -605,7 +610,8 @@ impl<'a> Socket<'a> {
+             remote_last_ack: None,
+             remote_last_win: 0,
+             remote_win_len: 0,
+-            remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
++            remote_win_shift: Self::win_shift_for(rx_capacity),
++            rx_capacity_max: 0,
+             remote_win_scale: None,
+             remote_has_sack: false,
+             remote_mss: DEFAULT_MSS,
+@@ -901,10 +907,59 @@ impl<'a> Socket<'a> {
+         self.state
+     }
+ 
+-    fn reset(&mut self) {
+-        let rx_cap_log2 =
+-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
++    /// The window scale shift a receive buffer of `capacity` octets needs.
++    fn win_shift_for(capacity: usize) -> u8 {
++        let cap_log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
++        // RFC 7323: no shift above 14.
++        cap_log2.saturating_sub(16).min(14) as u8
++    }
++
++    /// Let the receive buffer grow to `max` octets later (`grow_rx_buffer`):
++    /// the window scale, which is fixed when the connection opens, is chosen
++    /// for that size. Call it before `connect` or `listen`; on an open
++    /// connection it only takes effect when the socket is used again.
++    pub fn set_rx_capacity_max(&mut self, max: usize) {
++        self.rx_capacity_max = max;
++        if self.state == State::Closed {
++            self.remote_win_shift = Self::win_shift_for(max.max(self.rx_buffer.capacity()));
++        }
++    }
++
++    /// The shortest round trip time measured on this connection so far, in
++    /// milliseconds: the time from sending a segment to its acknowledgement,
++    /// without what delayed acknowledgements and queues added to the others.
++    pub fn rtt_min_ms(&self) -> Option<u32> {
++        self.rtte.min_rtt
++    }
++
++    /// The largest receive window this connection can advertise, in octets:
++    /// 65,535 unless both ends use window scaling.
++    pub fn rx_window_max(&self) -> usize {
++        (u16::MAX as usize) << self.remote_win_shift
++    }
++
++    /// Replace the receive buffer's storage with a larger one, keeping what
++    /// was received (out-of-order segments too). The window grows with it,
++    /// up to `rx_window_max`. Returns the old storage, or gives the new one
++    /// back if it is not larger.
++    pub fn grow_rx_buffer<T>(&mut self, storage: T) -> Result<ManagedSlice<'a, u8>, ManagedSlice<'a, u8>>
++    where
++        T: Into<ManagedSlice<'a, u8>>,
++    {
++        self.rx_buffer.grow(storage)
++    }
++
++    /// Replace the transmit buffer's storage with a larger one, keeping the
++    /// queued and unacknowledged octets. Returns the old storage, or gives
++    /// the new one back if it is not larger.
++    pub fn grow_tx_buffer<T>(&mut self, storage: T) -> Result<ManagedSlice<'a, u8>, ManagedSlice<'a, u8>>
++    where
++        T: Into<ManagedSlice<'a, u8>>,
++    {
++        self.tx_buffer.grow(storage)
++    }
+ 
++    fn reset(&mut self) {
+         self.state = State::Closed;
+         self.timer = Timer::new();
+         self.rtte = RttEstimator::default();
+@@ -921,7 +976,7 @@ impl<'a> Socket<'a> {
+         self.remote_last_win = 0;
+         self.remote_win_len = 0;
+         self.remote_win_scale = None;
+-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
++        self.remote_win_shift = Self::win_shift_for(self.rx_capacity_max.max(self.rx_buffer.capacity()));
+         self.remote_mss = DEFAULT_MSS;
+         self.remote_last_ts = None;
+         self.ack_delay_timer = AckDelayTimer::Idle;
+@@ -2825,7 +2880,15 @@ impl<'a> Socket<'a> {
+             .remote_last_seq
+             .max(repr.seq_number + repr.segment_len());
+         self.remote_last_ack = repr.ack_number;
+-        self.remote_last_win = repr.window_len;
++        // A SYN's window is not scaled, and `remote_last_win` is read as
++        // scaled: with a shift chosen for a buffer that can grow
++        // (`set_rx_capacity_max`), the SYN's value would stand for a window
++        // larger than the buffer until the next segment is sent.
++        self.remote_last_win = if repr.control == TcpControl::Syn {
++            repr.window_len.min(self.scaled_window())
++        } else {
++            repr.window_len
++        };
+ 
+         if repr.segment_len() > 0 {
+             self.rtte
+@@ -3451,6 +3514,40 @@ mod test {
+         }
+     }
+ 
++    #[test]
++    fn test_listen_syn_win_scale_for_a_buffer_that_grows() {
++        let mut s = socket_with_buffer_sizes(64, 32768);
++        s.set_rx_capacity_max(131072);
++        s.state = State::Listen;
++        s.listen_endpoint = LISTEN_END;
++        assert_eq!(s.remote_win_shift, 2);
++        send!(
++            s,
++            TcpRepr {
++                control: TcpControl::Syn,
++                seq_number: REMOTE_SEQ,
++                ack_number: None,
++                window_scale: Some(0),
++                ..SEND_TEMPL
++            }
++        );
++        recv!(
++            s,
++            [TcpRepr {
++                control: TcpControl::Syn,
++                seq_number: LOCAL_SEQ,
++                ack_number: Some(REMOTE_SEQ + 1),
++                max_seg_size: Some(BASE_MSS),
++                window_scale: Some(2),
++                window_len: 32768,
++                ..RECV_TEMPL
++            }]
++        );
++        // What the socket takes its window for is what it has room for.
++        assert_eq!((s.remote_last_win as usize) << s.remote_win_shift, 32768);
++        assert_eq!(s.rx_window_max(), 65535 << 2);
++    }
++
+     #[test]
+     fn test_listen_syn_tiny_mss_is_clamped() {
+         let mut s = socket_listen();
+diff --git a/src/storage/ring_buffer.rs b/src/storage/ring_buffer.rs
+index 7d461b6..2f6f993 100644
+--- a/src/storage/ring_buffer.rs
++++ b/src/storage/ring_buffer.rs
+@@ -111,6 +111,29 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
+     }
+ }
+ 
++impl<'a, T: 'a + Copy> RingBuffer<'a, T> {
++    /// Replace the storage with a larger one, keeping the contents: the
++    /// allocated elements and whatever was written past them with
++    /// `write_unallocated` stay at the same offsets. Returns the old storage,
++    /// or gives the new one back if it is not larger.
++    pub fn grow<S>(&mut self, storage: S) -> Result<ManagedSlice<'a, T>, ManagedSlice<'a, T>>
++    where
++        S: Into<ManagedSlice<'a, T>>,
++    {
++        let mut new = storage.into();
++        let old_cap = self.capacity();
++        if new.len() <= old_cap {
++            return Err(new);
++        }
++        // The old ring in logical order, from the read position.
++        let first = old_cap - self.read_at;
++        new[..first].copy_from_slice(&self.storage[self.read_at..]);
++        new[first..old_cap].copy_from_slice(&self.storage[..self.read_at]);
++        self.read_at = 0;
++        Ok(core::mem::replace(&mut self.storage, new))
++    }
++}
++
+ /// This is the "discrete" ring buffer interface: it operates with single elements,
+ /// and boundary conditions (empty/full) are errors.
+ impl<'a, T: 'a> RingBuffer<'a, T> {
+@@ -411,6 +434,23 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
+ mod test {
+     use super::*;
+ 
++    #[test]
++    fn test_buffer_grow() {
++        let mut ring = RingBuffer::new(vec![0u8; 8]);
++        assert_eq!(ring.enqueue_slice(b"abcdef"), 6);
++        assert_eq!(ring.dequeue_many(4), b"abcd"); // read position in the middle
++        assert_eq!(ring.enqueue_slice(b"ghij"), 4); // wraps: "efghij"
++        assert_eq!(ring.write_unallocated(1, b"Z"), 1); // out of order, past the end
++        assert!(ring.grow(vec![0u8; 8]).is_err());
++        assert_eq!(ring.grow(vec![0u8; 16]).unwrap().len(), 8);
++        assert_eq!((ring.capacity(), ring.len(), ring.window()), (16, 6, 10));
++        ring.enqueue_unallocated(2);
++        let mut out = [0u8; 16];
++        assert_eq!(ring.dequeue_slice(&mut out), 8);
++        assert_eq!(&out[..6], b"efghij");
++        assert_eq!(out[7], b'Z');
++    }
++
+     #[test]
+     fn test_buffer_length_changes() {
+         let mut ring = RingBuffer::new(vec![0; 2]);

@@ -12,6 +12,10 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: smoltcp submodule, patched
+        run: make smoltcp
+      - name: smoltcp patch tests
+        run: cargo test --manifest-path third_party/smoltcp/Cargo.toml --lib -- test_buffer_grow test_listen_syn_win_scale
       - name: Unit tests
         run: cargo test -p tsnx-core
       - name: Unit tests with the Switch's buffer limits

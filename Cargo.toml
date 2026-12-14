@@ -51,3 +51,8 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.chacha20poly1305]
 opt-level = 3
+
+# smoltcp 0.14.0 from the submodule, with patches/smoltcp-*.patch applied
+# (`make smoltcp`, which every make target that runs cargo depends on).
+[patch.crates-io]
+smoltcp = { path = "third_party/smoltcp" }

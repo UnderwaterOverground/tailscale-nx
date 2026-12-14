@@ -20,11 +20,14 @@ machine, without a console), and what we learned along the way.
 | `switch/app` | `tsnx-app.nro`: the engine in a homebrew app, with status, an echo self-test and a crypto benchmark (developer tool) |
 | `switch/speedtest` | `speedtest.nro`: throughput, socket call costs and SD card writes through the sysmodule, against `tools/speedtest-server.py` (developer tool) |
 | `third_party/tailscale-rs` | Vendored, `no_std`-ported crates from tailscale-rs (BSD-3). See `VENDORED.md`. |
+| `third_party/smoltcp` | smoltcp 0.14.0 as a submodule, built with `patches/smoltcp-*.patch` applied (socket buffers that can grow). `make smoltcp` applies them; the make targets that run cargo do it first. |
 | `e2e/` | Local tailnet: headscale (control, DERP, STUN) plus a stock `tailscaled` peer with TCP/UDP echo (port 7), HTTP (8080) and iperf3 (5201). `run-tests.sh` is the automated suite. |
 
 ## Build and test
 
 Requirements: Rust (stable for the host, nightly is pulled into the Docker image) and Docker.
+
+Cargo builds smoltcp from `third_party/smoltcp` (`[patch.crates-io]` in `Cargo.toml`). Before running `cargo` yourself on a fresh clone, run `make smoltcp` once: it fetches the submodule and applies the patches. Without them the build stops at a missing `grow_rx_buffer`.
 
 ```sh
 make host-test        # unit tests: crypto vectors, HPACK RFC vectors, HTTP/2, Noise, DERP, netstack
