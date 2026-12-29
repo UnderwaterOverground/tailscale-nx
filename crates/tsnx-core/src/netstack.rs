@@ -27,15 +27,23 @@ pub const MTU: usize = 1280;
 // budget: past it, new TCP sockets are refused and datagrams dropped
 // instead of the heap running out.
 //
-// TCP buffers are sized per connection from what is left of the budget (see
-// `tcp_buffer_size`): the first connections get the full size, later ones
-// less, down to TCP_MIN. A crowded budget makes connections slower (a TCP
-// window caps throughput at window / RTT) instead of refusing them.
+// A TCP buffer caps a connection at its size per round trip: the receive
+// buffer is the window offered, the send buffer what may be in flight. New
+// connections get buffers sized from what is left of the budget (see
+// `tcp_buffer_size`): the first the full TCP_RX / TCP_TX, later ones less,
+// down to TCP_MIN, so a crowded budget makes connections slower instead of
+// refusing them. A buffer that holds its transfer back then doubles, up to
+// TCP_RX_MAX / TCP_TX_MAX, while GROW_RESERVE of the budget stays free
+// (`grow_buffers`); idle and slow connections keep what they started with.
 #[cfg(not(any(target_os = "horizon", feature = "switch-limits")))]
 mod limits {
-    /// Largest receive / send buffer of one TCP connection.
+    /// Receive / send buffer of a new TCP connection, and what they may grow to.
     pub const TCP_RX: usize = 64 << 10;
     pub const TCP_TX: usize = 64 << 10;
+    pub const TCP_RX_MAX: usize = 256 << 10;
+    pub const TCP_TX_MAX: usize = 256 << 10;
+    /// Budget kept free when a buffer grows (see the Switch's).
+    pub const GROW_RESERVE: usize = 0;
     /// Datagrams queued per UDP socket (bytes, counting allocation size).
     pub const UDP_RX: usize = 512 << 10;
     pub const BUDGET: usize = usize::MAX;
@@ -49,6 +57,15 @@ mod limits {
 mod limits {
     pub const TCP_RX: usize = 32 << 10;
     pub const TCP_TX: usize = 32 << 10;
+    // PR #13 measured an HTTPS download from a peer 62 ms away on the
+    // console: 4 Mbit/s with 32 KB, 8 with 64 KB, 16 with 128 KB (window /
+    // round trip each time), and little more past it, while the heap's
+    // largest free block shrank fast.
+    pub const TCP_RX_MAX: usize = 128 << 10;
+    pub const TCP_TX_MAX: usize = 128 << 10;
+    /// Budget kept free when a buffer grows: a player opens its next
+    /// connection before it closes the last, which must get full buffers.
+    pub const GROW_RESERVE: usize = 96 << 10;
     pub const UDP_RX: usize = 64 << 10;
     /// Default; the sysmodule's config can change it (`set_budget`).
     pub const BUDGET: usize = 320 << 10;
@@ -68,6 +85,34 @@ fn tcp_buffer_size(free: usize, max: usize) -> usize {
         return TCP_MIN;
     }
     (1usize << (usize::BITS - 1 - tenth.leading_zeros())).clamp(TCP_MIN, max)
+}
+
+/// A buffer doubles when its transfer moved GROW_USED_NUM / GROW_USED_DEN of
+/// its size per round trip, or more, measured over GROW_ROUNDS round trips
+/// (GROW_MIN_SPAN at least): data arrives in bursts a round trip apart, and
+/// one round trip would see two bursts or none.
+const GROW_ROUNDS: u32 = 4;
+const GROW_MIN_SPAN: Duration = Duration::from_millis(100);
+const GROW_USED_NUM: u64 = 3;
+const GROW_USED_DEN: u64 = 4;
+/// Round trip taken for a connection with none measured (smoltcp times only
+/// its own segments, and not those it sent twice: a download whose SYN was
+/// lost never has one).
+const GROW_RTT_UNKNOWN: Duration = Duration::from_millis(100);
+/// After the heap refused a larger buffer, how long until the next try.
+const GROW_RETRY: Duration = Duration::from_secs(5);
+
+/// What moved through an open connection's buffers since `since`.
+#[derive(Default)]
+struct Meter {
+    since: Option<Instant>,
+    /// Bytes the app read, and bytes it wrote.
+    read: usize,
+    written: usize,
+    /// The send queue at `since`.
+    queued: usize,
+    /// No growing before this (see GROW_RETRY).
+    retry_at: Option<Instant>,
 }
 
 /// Zero bytes: `len` of them, or half as many and so on down to TCP_MIN
@@ -232,6 +277,8 @@ pub struct Netstack {
     socks: BTreeMap<SockId, Sock>,
     /// Closed TCP sockets still finishing their shutdown handshake.
     closing: Vec<Closing>,
+    /// Open TCP sockets' traffic (see `grow_buffers`).
+    meters: BTreeMap<SocketHandle, Meter>,
     next_id: SockId,
     next_port: u16,
     addrs: Vec<IpAddr>,
@@ -283,6 +330,7 @@ impl Netstack {
             dev,
             socks: BTreeMap::new(),
             closing: Vec::new(),
+            meters: BTreeMap::new(),
             next_id: 1,
             // Random start: after a restart with the same tailnet IP, reusing
             // the previous run's 4-tuples would collide with connections the
@@ -383,6 +431,7 @@ impl Netstack {
             != smoltcp::iface::PollResult::None;
         self.service_listeners();
         self.reap_closing();
+        self.grow_buffers(now);
         changed
     }
 
@@ -464,23 +513,35 @@ impl Netstack {
     }
 
     pub fn send(&mut self, id: SockId, data: &[u8]) -> Result<usize, NetError> {
-        let sock = self.tcp(id)?;
+        let h = self.tcp_handle(id)?;
+        let sock = self.sockets.get_mut::<tcp::Socket>(h);
         if !sock.may_send() {
             return Err(if sock.state() == tcp::State::SynSent { NetError::WouldBlock } else { NetError::NotConnected });
         }
         match sock.send_slice(data) {
             Ok(0) if !data.is_empty() => Err(NetError::WouldBlock),
-            Ok(n) => Ok(n),
+            Ok(n) => {
+                if let Some(m) = self.meters.get_mut(&h) {
+                    m.written += n;
+                }
+                Ok(n)
+            }
             Err(_) => Err(NetError::NotConnected),
         }
     }
 
     /// Reads stream data. `Ok(0)` means the peer closed (EOF).
     pub fn recv(&mut self, id: SockId, buf: &mut [u8]) -> Result<usize, NetError> {
-        let sock = self.tcp(id)?;
+        let h = self.tcp_handle(id)?;
+        let sock = self.sockets.get_mut::<tcp::Socket>(h);
         match sock.recv_slice(buf) {
             Ok(0) if sock.may_recv() || sock.state() == tcp::State::SynSent => Err(NetError::WouldBlock),
-            Ok(n) => Ok(n),
+            Ok(n) => {
+                if let Some(m) = self.meters.get_mut(&h) {
+                    m.read += n;
+                }
+                Ok(n)
+            }
             Err(tcp::RecvError::Finished) => Ok(0),
             Err(tcp::RecvError::InvalidState) => {
                 if sock.state() == tcp::State::Closed {
@@ -596,6 +657,7 @@ impl Netstack {
                 } else {
                     sock.close();
                 }
+                self.meters.remove(&h);
                 self.closing.push(Closing { handle: h, since, reset_at: None });
             }
             Some(Sock::Listener { listening, ready, .. }) => {
@@ -604,6 +666,7 @@ impl Netstack {
                 }
                 for h in ready {
                     self.sockets.get_mut::<tcp::Socket>(h).abort();
+                    self.meters.remove(&h);
                     self.closing.push(Closing { handle: h, since, reset_at: None });
                 }
             }
@@ -621,6 +684,13 @@ impl Netstack {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.socks.insert(id, s);
         id
+    }
+
+    fn tcp_handle(&self, id: SockId) -> Result<SocketHandle, NetError> {
+        match self.socks.get(&id) {
+            Some(Sock::Tcp(h)) => Ok(*h),
+            _ => Err(NetError::InvalidSocket),
+        }
     }
 
     fn tcp(&mut self, id: SockId) -> Result<&mut tcp::Socket<'static>, NetError> {
@@ -663,14 +733,89 @@ impl Netstack {
         };
         self.used += rx.len() + tx.len();
         let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
+        // The handshake settles the window scale: ask for the one the
+        // largest receive buffer needs.
+        sock.set_rx_capacity_max(TCP_RX_MAX);
         sock.set_nagle_enabled(false);
         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
-        Ok(self.sockets.add(sock))
+        let h = self.sockets.add(sock);
+        self.meters.insert(h, Meter::default());
+        Ok(h)
     }
 
     fn remove_tcp(&mut self, h: SocketHandle) {
         self.used -= tcp_buffers(self.sockets.get::<tcp::Socket>(h));
         self.sockets.remove(h);
+        self.meters.remove(&h);
+    }
+
+    /// Doubles the buffers that hold their transfer back. A receive buffer
+    /// the app empties, or a send buffer the peer acknowledges, about once a
+    /// round trip is what limits it (window / round trip); a transfer held
+    /// back by the link, the peer or the app moves less than that.
+    fn grow_buffers(&mut self, now: Instant) {
+        let mut grow = Vec::new();
+        for (&h, m) in self.meters.iter_mut() {
+            let sock = self.sockets.get::<tcp::Socket>(h);
+            // The shortest round trip: queues only add to the rest. Not the
+            // handshake's alone either: a SYN to an idle peer also waits for
+            // the tunnel to come up.
+            let rtt = match sock.min_rtt() {
+                Some(d) => Duration::from_micros(d.total_micros()).clamp(Duration::from_millis(1), Duration::from_secs(1)),
+                None if sock.may_recv() || sock.may_send() => GROW_RTT_UNKNOWN,
+                None => continue,
+            };
+            let Some(since) = m.since else {
+                (m.since, m.read, m.written, m.queued) = (Some(now), 0, 0, sock.send_queue());
+                continue;
+            };
+            let span = now.saturating_duration_since(since);
+            if span < (rtt * GROW_ROUNDS).max(GROW_MIN_SPAN) {
+                continue;
+            }
+            let queued = sock.send_queue();
+            let acked = (m.queued + m.written).saturating_sub(queued);
+            let used_up = |bytes: usize, size: usize| {
+                let per_rtt = bytes as u64 * rtt.as_micros() as u64 / span.as_micros().max(1) as u64;
+                per_rtt * GROW_USED_DEN >= size as u64 * GROW_USED_NUM
+            };
+            let (rx, tx) = (sock.may_recv() && used_up(m.read, sock.recv_capacity()), sock.may_send() && used_up(acked, sock.send_capacity()));
+            (m.since, m.read, m.written, m.queued) = (Some(now), 0, 0, queued);
+            if m.retry_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            if rx {
+                grow.push((h, true, rtt));
+            }
+            if tx {
+                grow.push((h, false, rtt));
+            }
+        }
+        for (h, rx, rtt) in grow {
+            let sock = self.sockets.get_mut::<tcp::Socket>(h);
+            // Past 64 KB a window needs scaling, which the peer may not do.
+            let (cur, max) = if rx { (sock.recv_capacity(), TCP_RX_MAX.min(sock.rx_window_max())) } else { (sock.send_capacity(), TCP_TX_MAX) };
+            let new = cur.saturating_mul(2).min(max);
+            if new <= cur || self.used.saturating_add(new - cur).saturating_add(GROW_RESERVE) > self.budget {
+                continue;
+            }
+            // Old and new exist together for a moment: on the Switch's fixed
+            // heap that can fail with budget to spare.
+            let mut storage = Vec::new();
+            if storage.try_reserve_exact(new).is_err() {
+                if let Some(m) = self.meters.get_mut(&h) {
+                    m.retry_at = Some(now + GROW_RETRY);
+                }
+                log::info!("tcp: no room for a {} KB buffer", new >> 10);
+                continue;
+            }
+            storage.resize(new, 0);
+            let grown = if rx { sock.grow_rx_buffer(storage) } else { sock.grow_tx_buffer(storage) };
+            if grown.is_ok() {
+                self.used += new - cur;
+                log::info!("tcp: {} buffer {} -> {} KB (round trip {} ms)", if rx { "receive" } else { "send" }, cur >> 10, new >> 10, rtt.as_millis());
+            }
+        }
     }
 
     fn new_listening(&mut self, port: u16) -> Result<SocketHandle, NetError> {
@@ -1744,6 +1889,158 @@ mod tests {
         let id = a.tcp_connect(SocketAddr::new(b_ip, 99)).unwrap();
         assert_eq!(a.tcp(id).unwrap().recv_capacity(), TCP_RX);
         assert!(a.tcp_stats().closing < 4);
+    }
+
+    /// How a simulated download went (see `download`).
+    struct Download {
+        mbit: f64,
+        /// The client's receive buffer and the server's send buffer at the end.
+        rx: usize,
+        tx: usize,
+        /// The client stack's budget bytes in use at the end.
+        #[cfg_attr(not(any(target_os = "horizon", feature = "switch-limits")), allow(dead_code))]
+        used: usize,
+    }
+
+    /// Byte `i` of the stream the server sends: not periodic in any buffer size.
+    fn stream_byte(i: usize) -> u8 {
+        (i.wrapping_mul(0x9E37_79B1) >> 11) as u8
+    }
+
+    /// `a` downloads from `b` for 7 s over a link with `rtt_ms` of round trip
+    /// (the first 2 s not counted), opened while `others` connections are
+    /// open. The server writes `pace` bytes a millisecond at most, and every
+    /// `lose`th of its data packets is lost. Panics if the client reads
+    /// anything but what the server wrote.
+    fn download(rtt_ms: u64, others: u16, pace: Option<usize>, lose: Option<u32>) -> Download {
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        for i in 0..others {
+            a.tcp_connect(SocketAddr::new(b_ip, 9000 + i)).unwrap();
+        }
+        // Their SYNs are lost, so they stay open and keep their buffers.
+        a.poll(now);
+        a.take_outbound().for_each(drop);
+        let listener = b.tcp_listen(443, 1).unwrap();
+        let client = a.tcp_connect(SocketAddr::new(b_ip, 443)).unwrap();
+        let (mut to_a, mut to_b) = (VecDeque::<(u64, Vec<u8>)>::new(), VecDeque::<(u64, Vec<u8>)>::new());
+        let (mut server, mut written, mut read, mut counted, mut data_pkts) = (None, 0usize, 0usize, 0usize, 0u32);
+        let mut chunk = vec![0u8; 64 << 10];
+        let mut buf = vec![0u8; 64 << 10];
+        let (warm_up, total) = (2_000u64, 7_000u64);
+        for ms in 0..total {
+            now = now + Duration::from_millis(1);
+            while to_a.front().is_some_and(|(at, _)| *at <= ms) {
+                a.inject(to_a.pop_front().unwrap().1);
+            }
+            while to_b.front().is_some_and(|(at, _)| *at <= ms) {
+                b.inject(to_b.pop_front().unwrap().1);
+            }
+            if server.is_none() {
+                server = b.tcp_accept(listener).ok().map(|(id, _)| id);
+            }
+            if let Some(id) = server {
+                let len = pace.unwrap_or(chunk.len()).min(chunk.len());
+                for (i, byte) in chunk[..len].iter_mut().enumerate() {
+                    *byte = stream_byte(written + i);
+                }
+                written += b.send(id, &chunk[..len]).unwrap_or(0);
+            }
+            b.poll(now);
+            for pkt in b.take_outbound() {
+                if pkt.len() > 200 {
+                    data_pkts += 1;
+                    if lose.is_some_and(|n| data_pkts % n == 0) {
+                        continue;
+                    }
+                }
+                to_a.push_back((ms + rtt_ms / 2, pkt));
+            }
+            a.poll(now);
+            while let Ok(n) = a.recv(client, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for (i, &byte) in buf[..n].iter().enumerate() {
+                    assert_eq!(byte, stream_byte(read + i), "byte {} of the stream", read + i);
+                }
+                read += n;
+                if ms >= warm_up {
+                    counted += n;
+                }
+            }
+            a.poll(now);
+            to_b.extend(a.take_outbound().map(|pkt| (ms + rtt_ms / 2, pkt)));
+        }
+        Download {
+            mbit: counted as f64 * 8.0 / 1e6 / ((total - warm_up) as f64 / 1e3),
+            rx: a.tcp(client).unwrap().recv_capacity(),
+            tx: b.tcp(server.unwrap()).unwrap().send_capacity(),
+            used: a.buffer_usage(),
+        }
+    }
+
+    /// Window / round trip, in Mbit/s.
+    fn window_mbit(window: usize, rtt_ms: u64) -> f64 {
+        window as f64 * 8.0 / 1e6 / (rtt_ms as f64 / 1e3)
+    }
+
+    /// A distant transfer that its buffers hold back gets larger ones at
+    /// both ends (the receiver's window, the sender's bytes in flight), and
+    /// runs at their window / round trip.
+    #[test]
+    fn buffers_grow_for_a_distant_transfer() {
+        let d = download(62, 0, None, None);
+        assert_eq!((d.rx, d.tx), (TCP_RX_MAX, TCP_TX_MAX));
+        let start = window_mbit(TCP_RX.min(TCP_TX), 62);
+        assert!(d.mbit > 1.8 * start, "{:.1} Mbit/s, {start:.1} without growing", d.mbit);
+        #[cfg(any(target_os = "horizon", feature = "switch-limits"))]
+        {
+            let full = window_mbit(TCP_RX_MAX.min(TCP_TX_MAX), 62);
+            assert!(d.mbit > 0.85 * full, "{:.1} of {full:.1} Mbit/s", d.mbit);
+        }
+    }
+
+    /// Buffers that aren't the limit stay as they were: an idle connection,
+    /// a film slower than the window allows, and a peer so near that the
+    /// window is never used up in a round trip.
+    #[test]
+    fn buffers_stay_when_they_are_not_the_limit() {
+        // A 2.3 Mbit/s film is 288 bytes a millisecond.
+        for (what, rtt_ms, pace) in [("idle", 62, 0), ("film", 62, 288), ("near", 4, 2500)] {
+            let d = download(rtt_ms, 0, Some(pace), None);
+            assert_eq!((d.rx, d.tx), (TCP_RX, TCP_TX), "{what}");
+            if pace > 0 {
+                let asked = pace as f64 * 8.0 / 1e3;
+                assert!(d.mbit > 0.95 * asked, "{what}: {:.2} of {asked:.2} Mbit/s", d.mbit);
+            }
+        }
+    }
+
+    /// Growing loses nothing, with packets lost on the way too (`download`
+    /// checks every byte): at 1% the buffers still grow; at 4% congestion
+    /// control holds the transfer back instead, and they needn't. A film on
+    /// the second or third connection, which start with smaller buffers,
+    /// gets enough.
+    #[test]
+    fn grown_buffers_keep_the_data() {
+        assert!(download(62, 0, None, Some(97)).rx > TCP_RX, "grew with 1% lost");
+        download(62, 0, None, Some(23));
+        for others in 1..3 {
+            let d = download(62, others, Some(288), None);
+            assert!(d.mbit > 0.95 * 2.3, "{:.2} Mbit/s with {others} open", d.mbit);
+        }
+    }
+
+    /// Growing always leaves GROW_RESERVE of the budget for the next
+    /// connection (the Switch's limits).
+    #[cfg(any(target_os = "horizon", feature = "switch-limits"))]
+    #[test]
+    fn growing_leaves_room_for_the_next_connection() {
+        for others in [1, 2, 4] {
+            let d = download(62, others, None, None);
+            assert!(d.used + GROW_RESERVE <= BUDGET || d.rx <= TCP_RX, "{others} open: {} KB used", d.used >> 10);
+            assert!(d.used <= BUDGET);
+        }
     }
 
     /// With the budget used up by closing sockets, a new connection still
