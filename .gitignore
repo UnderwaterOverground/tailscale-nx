@@ -12,3 +12,5 @@
 /dist
 *.ovl
 /switch/sysmodule/dist
+/third_party/smoltcp/target
+/third_party/smoltcp/Cargo.lock

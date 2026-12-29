@@ -173,6 +173,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    // tsnx: the shortest sample, for `Socket::min_rtt`.
+    min_rtt: Option<u32>,
 }
 
 impl Default for RttEstimator {
@@ -185,6 +187,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            min_rtt: None,
         }
     }
 }
@@ -200,6 +203,8 @@ impl RttEstimator {
     }
 
     fn sample(&mut self, new_rtt: u32) {
+        // tsnx: keep the shortest.
+        self.min_rtt = Some(self.min_rtt.map_or(new_rtt, |m| m.min(new_rtt)));
         if self.have_measurement {
             // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
             let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
@@ -503,6 +508,9 @@ pub struct Socket<'a> {
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
+    // tsnx: the largest the receive buffer may grow to (`set_rx_capacity_max`),
+    // which the window scale is chosen for.
+    rx_capacity_max: usize,
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
@@ -566,6 +574,13 @@ const DEFAULT_MSS: usize = 536;
 /// timestamps) so that every segment carries some payload.
 const MIN_REMOTE_MSS: usize = 48;
 
+// tsnx: the window scale a receive buffer of `capacity` octets needs (RFC
+// 7323: 14 at most).
+fn win_shift_for(capacity: usize) -> u8 {
+    let log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
+    log2.saturating_sub(16).min(14) as u8
+}
+
 impl<'a> Socket<'a> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
@@ -584,8 +599,6 @@ impl<'a> Socket<'a> {
         if rx_capacity > (1 << 30) {
             panic!("receiving buffer too large, cannot exceed 1 GiB")
         }
-        let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_capacity.leading_zeros() as usize;
-
         Socket {
             state: State::Closed,
             timer: Timer::new(),
@@ -605,7 +618,8 @@ impl<'a> Socket<'a> {
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
-            remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            remote_win_shift: win_shift_for(rx_capacity),
+            rx_capacity_max: 0,
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -901,10 +915,47 @@ impl<'a> Socket<'a> {
         self.state
     }
 
-    fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+    // tsnx: buffers that grow while the connection is open.
 
+    /// Lets the receive buffer grow to `max` octets later (`grow_rx_buffer`).
+    /// The window scale is settled by the handshake, so it is chosen for
+    /// `max` from then on: call this before `connect` or `listen`.
+    pub fn set_rx_capacity_max(&mut self, max: usize) {
+        self.rx_capacity_max = max;
+        if self.state == State::Closed {
+            self.remote_win_shift = win_shift_for(max.max(self.rx_buffer.capacity()));
+        }
+    }
+
+    /// The largest receive window this connection can offer: 65,535 octets
+    /// unless both ends scale windows.
+    pub fn rx_window_max(&self) -> usize {
+        (u16::MAX as usize) << self.remote_win_shift
+    }
+
+    /// The shortest round trip measured on this connection, from one of our
+    /// segments to its acknowledgement (smoltcp times only those, and not
+    /// retransmitted ones).
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.rtte.min_rtt.map(|ms| Duration::from_millis(ms as u64))
+    }
+
+    /// Moves the receive buffer into `storage`, which must be larger, keeping
+    /// what it holds (out-of-order segments too); the window grows with it,
+    /// up to `rx_window_max`. Gives `storage` back if it isn't larger.
+    #[cfg(feature = "alloc")]
+    pub fn grow_rx_buffer(&mut self, storage: alloc::vec::Vec<u8>) -> Result<(), alloc::vec::Vec<u8>> {
+        self.rx_buffer.grow_owned(storage)
+    }
+
+    /// Moves the transmit buffer into `storage`, which must be larger, keeping
+    /// what is queued and unacknowledged. As `grow_rx_buffer`.
+    #[cfg(feature = "alloc")]
+    pub fn grow_tx_buffer(&mut self, storage: alloc::vec::Vec<u8>) -> Result<(), alloc::vec::Vec<u8>> {
+        self.tx_buffer.grow_owned(storage)
+    }
+
+    fn reset(&mut self) {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
@@ -921,7 +972,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = win_shift_for(self.rx_capacity_max.max(self.rx_buffer.capacity()));
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -2825,7 +2876,14 @@ impl<'a> Socket<'a> {
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
+        // tsnx: a SYN's window isn't scaled, while `remote_last_win` is read as
+        // scaled: with a shift chosen for a larger buffer, the SYN's value
+        // would stand for more window than there is, until the next segment.
+        self.remote_last_win = if repr.control == TcpControl::Syn {
+            repr.window_len.min(self.scaled_window())
+        } else {
+            repr.window_len
+        };
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -3403,6 +3461,63 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    // tsnx: a buffer that may grow gets the scale for its largest size, and
+    // the SYN-ACK's unscaled window is taken for what it is.
+    #[test]
+    fn test_tsnx_listen_syn_win_scale_for_growth() {
+        let mut s = socket_with_buffer_sizes(64, 32768);
+        s.set_rx_capacity_max(131072);
+        s.state = State::Listen;
+        s.listen_endpoint = LISTEN_END;
+        assert_eq!(s.remote_win_shift, 2);
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(2),
+                window_len: 32768,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!((s.remote_last_win as usize) << s.remote_win_shift, 32768);
+        assert_eq!(s.rx_window_max(), 65535 << 2);
+    }
+
+    // tsnx: a grown receive buffer keeps its data and offers the larger window.
+    #[test]
+    fn test_tsnx_grow_rx_buffer_keeps_data() {
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[1; 40],
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.grow_rx_buffer(vec![0; 32]).is_err());
+        assert!(s.grow_rx_buffer(vec![0; 128]).is_ok());
+        assert_eq!((s.recv_capacity(), s.recv_queue()), (128, 40));
+        assert_eq!(s.scaled_window(), 128 - 40);
+        let mut buf = [0u8; 64];
+        assert_eq!(s.recv_slice(&mut buf), Ok(40));
+        assert_eq!(&buf[..40], &[1; 40][..]);
     }
 
     #[test]

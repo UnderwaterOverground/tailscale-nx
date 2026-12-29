@@ -369,3 +369,6 @@ check-cfg = [
 
 [profile.release]
 debug = 2
+
+# tsnx: its own workspace, so its unit tests run from here (cargo test --lib).
+[workspace]

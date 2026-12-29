@@ -14,8 +14,22 @@ library's own unit tests are in `src/` and still run:
 
 ## Changes
 
-Every change is marked with a `// tsnx:` comment; `grep -rn "tsnx:" .`
-lists them.
+Every change is marked with a `// tsnx:` comment (`# tsnx:` in
+`Cargo.toml`); `grep -rn "tsnx:" .` lists them. All are for TCP socket
+buffers that grow while the connection is open (`crates/tsnx-core/src/netstack.rs`):
+
+- `RingBuffer::grow_owned`: moves a ring's contents into larger storage,
+  keeping data written past the allocated part (out-of-order segments).
+- `tcp::Socket::grow_rx_buffer` / `grow_tx_buffer`, on top of it.
+- `tcp::Socket::set_rx_capacity_max`: the window scale, fixed by the
+  handshake, is chosen for the largest size the receive buffer may reach
+  (also in `reset`), and `rx_window_max` gives the window that allows.
+- `tcp::Socket::min_rtt`: the shortest round trip sample.
+- A SYN's window is unscaled: `remote_last_win` takes it scaled, so a
+  shift chosen for a larger buffer doesn't overstate the window offered.
+- Tests for each, named `test_tsnx_*` and `test_grow_owned_*`.
+- `Cargo.toml`: an empty `[workspace]`, so the library's tests run from
+  this directory.
 
 To move to a newer smoltcp: copy the new release's files over these, then
 make the marked changes again.

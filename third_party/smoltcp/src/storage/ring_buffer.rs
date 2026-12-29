@@ -111,6 +111,28 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 }
 
+// tsnx: growing in place, for TCP buffers that grow while in use.
+#[cfg(feature = "alloc")]
+impl<'a, T: 'a + Copy> RingBuffer<'a, T> {
+    /// Moves the contents into `storage`, which must be larger: what is
+    /// allocated, and what was written past it with `write_unallocated`, keep
+    /// their offsets from the read position. Gives `storage` back if it
+    /// isn't larger.
+    pub fn grow_owned(&mut self, mut storage: alloc::vec::Vec<T>) -> Result<(), alloc::vec::Vec<T>> {
+        let cap = self.capacity();
+        if storage.len() <= cap {
+            return Err(storage);
+        }
+        // The old ring in order from the read position: its tail, then its head.
+        let tail = cap - self.read_at;
+        storage[..tail].copy_from_slice(&self.storage[self.read_at..]);
+        storage[tail..cap].copy_from_slice(&self.storage[..self.read_at]);
+        self.storage = ManagedSlice::Owned(storage);
+        self.read_at = 0;
+        Ok(())
+    }
+}
+
 /// This is the "discrete" ring buffer interface: it operates with single elements,
 /// and boundary conditions (empty/full) are errors.
 impl<'a, T: 'a> RingBuffer<'a, T> {
@@ -410,6 +432,24 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    // tsnx
+    #[test]
+    fn test_grow_owned_keeps_wrapped_and_unallocated_data() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        assert_eq!(ring.enqueue_slice(b"012345"), 6);
+        assert_eq!(ring.dequeue_many(4), b"0123");
+        assert_eq!(ring.enqueue_slice(b"6789"), 4); // "456789", wrapped
+        assert_eq!(ring.write_unallocated(1, b"X"), 1); // past what's allocated
+        assert!(ring.grow_owned(vec![0u8; 8]).is_err());
+        assert!(ring.grow_owned(vec![0u8; 16]).is_ok());
+        assert_eq!((ring.capacity(), ring.len()), (16, 6));
+        ring.enqueue_unallocated(2);
+        let mut out = [0u8; 16];
+        assert_eq!(ring.dequeue_slice(&mut out), 8);
+        assert_eq!(&out[..6], b"456789");
+        assert_eq!(out[7], b'X');
+    }
 
     #[test]
     fn test_buffer_length_changes() {
