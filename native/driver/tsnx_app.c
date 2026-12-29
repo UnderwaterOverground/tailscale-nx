@@ -245,10 +245,8 @@ static uint64_t http_date(const char *host) {
     return t;
 }
 
-uint64_t tsnx_sane_unix_time(uint64_t system_unix, const char *control_url, bool *corrected) {
-    *corrected = false;
-    if (plausible(system_unix)) return system_unix;
-    // Host part of the control URL.
+// The control server's time from its HTTP Date header, or 0.
+static uint64_t control_date(const char *control_url) {
     char host[256];
     const char *h = strstr(control_url, "://");
     h = h ? h + 3 : control_url;
@@ -256,8 +254,21 @@ uint64_t tsnx_sane_unix_time(uint64_t system_unix, const char *control_url, bool
     if (len == 0 || len >= sizeof host) return 0;
     memcpy(host, h, len);
     host[len] = 0;
-    uint64_t net = http_date(host);
-    if (!plausible(net)) return 0;
+    const uint64_t net = http_date(host);
+    return plausible(net) ? net : 0;
+}
+
+uint64_t tsnx_checked_unix_time(uint64_t system_unix, bool system_synced, const char *control_url, bool *corrected) {
+    *corrected = false;
+    if (system_synced && plausible(system_unix)) return system_unix;
+    const uint64_t net = control_date(control_url);
+    if (net == 0) return plausible(system_unix) ? system_unix : 0;
+    const uint64_t off = net > system_unix ? net - system_unix : system_unix - net;
+    if (plausible(system_unix) && off <= TSNX_CLOCK_TOLERANCE) return system_unix;
     *corrected = true;
     return net;
+}
+
+uint64_t tsnx_sane_unix_time(uint64_t system_unix, const char *control_url, bool *corrected) {
+    return tsnx_checked_unix_time(system_unix, true, control_url, corrected);
 }

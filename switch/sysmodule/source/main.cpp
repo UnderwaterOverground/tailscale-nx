@@ -516,14 +516,18 @@ namespace ams {
         // has room for only so many clients' clocks, and a new homebrew app
         // can't start without them (libnx fails with 2345-0038), so the
         // clocks are opened only while reading, never held.
-        u64 ConsoleUnixTime() {
+        // *synced: it's the network clock (the user clock may be anything).
+        u64 ConsoleUnixTime(bool *synced) {
+            *synced = false;
             if (const Result rc = timeInitialize(); R_FAILED(rc)) {
                 Log("time service: 0x%x (clock from server)", rc.GetValue());
                 return 0;
             }
             u64 t = 0;
-            if (R_FAILED(timeGetCurrentTime(TimeType_NetworkSystemClock, &t)) || t <= static_cast<u64>(TSNX_BUILD_UNIX)) {
-                if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &t))) t = 0;
+            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_NetworkSystemClock, &t)) && t > static_cast<u64>(TSNX_BUILD_UNIX)) {
+                *synced = true;
+            } else if (R_FAILED(timeGetCurrentTime(TimeType_UserSystemClock, &t))) {
+                t = 0;
             }
             timeExit();
             return t;
@@ -1126,11 +1130,16 @@ namespace ams {
             if (ca_len <= 0) Log("cannot read ca_cert %s", cfg.ca_cert);
         }
 
-        bool corrected = false;
-        const u64 console_time = ConsoleUnixTime();
-        u64 unix_time = tsnx_sane_unix_time(console_time, cfg.control_url, &corrected);
-        if (corrected) Log("console clock implausible (%llu); using the control server's time (%llu)",
-                           static_cast<unsigned long long>(console_time), static_cast<unsigned long long>(unix_time));
+        bool corrected = false, synced = false;
+        const u64 console_time = ConsoleUnixTime(&synced);
+        u64 unix_time = tsnx_checked_unix_time(console_time, synced, cfg.control_url, &corrected);
+        if (corrected) {
+            const long long off = static_cast<long long>(unix_time) - static_cast<long long>(console_time);
+            Log("console clock is %lld day(s) %s (%llu); using the control server's time (%llu), and certificate dates aren't checked. "
+                "Set the date and time in System Settings",
+                (off < 0 ? -off : off) / 86400, off < 0 ? "ahead" : "behind", static_cast<unsigned long long>(console_time),
+                static_cast<unsigned long long>(unix_time));
+        }
         const bool clock_right = unix_time != 0 && !corrected;
         if (unix_time == 0) unix_time = console_time;
         // The console's ssl service does our TLS (control, DERP, the update

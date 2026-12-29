@@ -33,6 +33,15 @@ int tsnx_state_set_node(const char *path, const uint8_t node[32]);
 #define TSNX_CLOCK_MAX_AHEAD (3ull * 365 * 86400)
 uint64_t tsnx_sane_unix_time(uint64_t system_unix, const char *control_url, bool *corrected);
 
+// The same, but a clock nothing has synced (`system_synced` false: on the
+// console, the user clock, since the network clock never synced) is checked
+// against the server even when plausible: a clock days off fails
+// certificate dates, which only say "couldn't reach the control server".
+// If the two differ by more than TSNX_CLOCK_TOLERANCE, the server's time
+// is used and *corrected set. If the server can't be asked, it's as above.
+#define TSNX_CLOCK_TOLERANCE (86400ull)
+uint64_t tsnx_checked_unix_time(uint64_t system_unix, bool system_synced, const char *control_url, bool *corrected);
+
 // Parses an RFC 7231 IMF-fixdate ("Fri, 02 Oct 2026 10:24:03 GMT"). 0 on error.
 uint64_t tsnx_parse_http_date(const char *s);
 
