@@ -9,6 +9,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
@@ -86,6 +87,49 @@ fn zeroed_up_to(mut len: usize) -> Option<Vec<u8>> {
 }
 
 const EPHEMERAL_PORTS: core::ops::RangeInclusive<u16> = 49152..=65535;
+
+// A socket the app has closed keeps its buffers until TCP's goodbye is
+// done, so that must not drag on. A download closed halfway (a player
+// stopping or seeking) used to fill the closed socket's receive buffer and
+// then answer the sender's window probes for ever, its buffers lost to
+// every later connection.
+/// Longest wait for the peer's FIN once it has acknowledged ours.
+const CLOSE_FIN_WAIT: Duration = Duration::from_secs(10);
+/// Longest a closed socket may take in all (say, delivering what the app
+/// sent before closing to a peer that has stopped reading): then it's reset.
+const CLOSE_MAX: Duration = Duration::from_secs(60);
+/// Longest wait for a reset to leave (the tunnel's queue may be full).
+const RESET_GRACE: Duration = Duration::from_secs(2);
+
+/// A TCP socket the app has closed, still saying goodbye.
+struct Closing {
+    handle: SocketHandle,
+    /// When the app closed it.
+    since: Instant,
+    /// When it was reset, if it has been and the reset hasn't left yet.
+    reset_at: Option<Instant>,
+}
+
+impl Closing {
+    /// When `reap_closing` must look at it again, packets or none.
+    fn deadline(&self, now: Instant) -> Instant {
+        match self.reset_at {
+            Some(at) => at + RESET_GRACE,
+            None if now < self.since + CLOSE_FIN_WAIT => self.since + CLOSE_FIN_WAIT,
+            None => self.since + CLOSE_MAX,
+        }
+    }
+}
+
+/// Tailnet TCP sockets, for the sysmodule's heap log line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpStats {
+    /// Sockets apps hold: connections, and listeners with a socket armed.
+    pub open: usize,
+    /// Closed sockets still saying goodbye, and their buffers' bytes.
+    pub closing: usize,
+    pub closing_bytes: usize,
+}
 
 pub type SockId = u32;
 
@@ -187,7 +231,7 @@ pub struct Netstack {
     dev: Queues,
     socks: BTreeMap<SockId, Sock>,
     /// Closed TCP sockets still finishing their shutdown handshake.
-    closing: Vec<SocketHandle>,
+    closing: Vec<Closing>,
     next_id: SockId,
     next_port: u16,
     addrs: Vec<IpAddr>,
@@ -298,6 +342,20 @@ impl Netstack {
         self.used
     }
 
+    pub fn tcp_stats(&self) -> TcpStats {
+        let open = self
+            .socks
+            .values()
+            .map(|s| match s {
+                Sock::Tcp(_) => 1,
+                Sock::Listener { listening, ready, .. } => usize::from(listening.is_some()) + ready.len(),
+                Sock::Udp { .. } => 0,
+            })
+            .sum();
+        let closing_bytes = self.closing.iter().map(|c| tcp_buffers(self.sockets.get::<tcp::Socket>(c.handle))).sum();
+        TcpStats { open, closing: self.closing.len(), closing_bytes }
+    }
+
     /// Releases spare queue capacity (see [`crate::trim_vec`]).
     pub fn trim(&mut self) {
         self.dev.inbound.shrink_to_fit();
@@ -335,8 +393,16 @@ impl Netstack {
 
     /// When [`Self::poll`] should next run (absent new input).
     pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
-        let at = self.iface.poll_at(smol_now(now), &self.sockets)?;
-        Some(Instant::from_nanos(at.total_micros().max(0) as u64 * 1000))
+        let stack = self
+            .iface
+            .poll_at(smol_now(now), &self.sockets)
+            .map(|at| Instant::from_nanos(at.total_micros().max(0) as u64 * 1000));
+        // Closed sockets are given up on by the clock alone.
+        let closing = self.closing.iter().map(|c| c.deadline(now)).min();
+        match (stack, closing) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // ---- socket API ------------------------------------------------------
@@ -515,11 +581,22 @@ impl Netstack {
         self.close(id);
     }
 
+    /// Closes a socket for good. A connection says goodbye politely (what
+    /// the app sent is still delivered, then FIN), unless received data is
+    /// left unread: then, as BSD sockets do, the peer gets a reset, which
+    /// tells a sender to stop. An app that only wants to stop sending keeps
+    /// the socket and calls [`Self::shutdown_write`].
     pub fn close(&mut self, id: SockId) {
+        let since = self.last_now;
         match self.socks.remove(&id) {
             Some(Sock::Tcp(h)) => {
-                self.sockets.get_mut::<tcp::Socket>(h).close();
-                self.closing.push(h);
+                let sock = self.sockets.get_mut::<tcp::Socket>(h);
+                if sock.recv_queue() > 0 {
+                    sock.abort();
+                } else {
+                    sock.close();
+                }
+                self.closing.push(Closing { handle: h, since, reset_at: None });
             }
             Some(Sock::Listener { listening, ready, .. }) => {
                 if let Some(h) = listening {
@@ -527,7 +604,7 @@ impl Netstack {
                 }
                 for h in ready {
                     self.sockets.get_mut::<tcp::Socket>(h).abort();
-                    self.closing.push(h);
+                    self.closing.push(Closing { handle: h, since, reset_at: None });
                 }
             }
             Some(Sock::Udp { rx_bytes, .. }) => {
@@ -557,9 +634,19 @@ impl Netstack {
     /// still finishing their shutdown give way first (oldest first): apps
     /// like Moonlight open and close many connections in a burst, and a
     /// live connection matters more than a polite goodbye on a dead one.
+    /// Those with nothing left to deliver go as soon as the new socket would
+    /// get less than full buffers; the rest only when it would get none.
     fn new_tcp(&mut self) -> Result<SocketHandle, NetError> {
+        while tcp_buffer_size(self.budget.saturating_sub(self.used), TCP_RX) < TCP_RX {
+            let sockets = &self.sockets;
+            let Some(i) = self.closing.iter().position(|c| sockets.get::<tcp::Socket>(c.handle).send_queue() == 0) else {
+                break;
+            };
+            let h = self.closing.remove(i).handle;
+            self.remove_tcp(h);
+        }
         while self.used.saturating_add(2 * TCP_MIN) > self.budget && !self.closing.is_empty() {
-            let h = self.closing.remove(0);
+            let h = self.closing.remove(0).handle;
             // Dropped without its RST; the peer gets one if it sends again.
             self.remove_tcp(h);
         }
@@ -719,16 +806,40 @@ impl Netstack {
         }
     }
 
+    /// Frees closed sockets that are done, and resets those that won't be
+    /// soon (see CLOSE_FIN_WAIT). Runs after smoltcp's poll, so a reset made
+    /// here goes out with the next one: the socket stays until then.
     fn reap_closing(&mut self) {
         let sockets = &mut self.sockets;
+        let now = self.last_now;
         let mut freed = 0;
-        self.closing.retain(|&h| {
-            // TIME_WAIT only guards against stray old segments; not worth
-            // holding a socket's buffers for.
-            let done = matches!(sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed | tcp::State::TimeWait);
+        self.closing.retain_mut(|c| {
+            let sock = sockets.get_mut::<tcp::Socket>(c.handle);
+            let done = match sock.state() {
+                // TIME_WAIT only guards against stray old segments; not worth
+                // holding a socket's buffers for.
+                tcp::State::TimeWait => true,
+                // Closed with its 4-tuple forgotten: by the handshake, by the
+                // peer's reset, or by ours once it was sent.
+                tcp::State::Closed if sock.remote_endpoint().is_none() => true,
+                // Ours is still to be sent.
+                tcp::State::Closed => now >= *c.reset_at.get_or_insert(now) + RESET_GRACE,
+                state => {
+                    // Data arrived that nobody will read, the peer won't
+                    // finish, or it all takes too long.
+                    if sock.recv_queue() > 0
+                        || (state == tcp::State::FinWait2 && now >= c.since + CLOSE_FIN_WAIT)
+                        || now >= c.since + CLOSE_MAX
+                    {
+                        sock.abort();
+                        c.reset_at = Some(now);
+                    }
+                    false
+                }
+            };
             if done {
-                freed += tcp_buffers(sockets.get::<tcp::Socket>(h));
-                sockets.remove(h);
+                freed += tcp_buffers(sock);
+                sockets.remove(c.handle);
             }
             !done
         });
@@ -1437,6 +1548,202 @@ mod tests {
         b.close(server);
         exchange(&mut a, &mut b, &mut now, 500);
         assert_eq!(a.buffer_usage(), 0, "client side released before TIME_WAIT ends");
+    }
+
+    /// Two stacks, `a` and `b`, with b's address.
+    fn two_stacks() -> (Netstack, Netstack, IpAddr, Instant) {
+        let (a_ip, b_ip) = (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)));
+        let now = Instant::from_millis(0);
+        let (mut a, mut b) = (Netstack::new(now), Netstack::new(now));
+        a.set_addresses(&[a_ip]);
+        b.set_addresses(&[b_ip]);
+        (a, b, b_ip, now)
+    }
+
+    /// A connection from `a` to `b`'s `port`: (a's end, b's end).
+    fn connection(a: &mut Netstack, b: &mut Netstack, b_ip: IpAddr, port: u16, now: &mut Instant) -> (SockId, SockId) {
+        let listener = b.tcp_listen(port, 4).unwrap();
+        let client = a.tcp_connect(SocketAddr::new(b_ip, port)).unwrap();
+        exchange(a, b, now, 200);
+        (client, b.tcp_accept(listener).unwrap().0)
+    }
+
+    fn drain(n: &mut Netstack, id: SockId) -> usize {
+        let mut buf = [0u8; 4096];
+        let mut got = 0;
+        while let Ok(k) = n.recv(id, &mut buf) {
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        got
+    }
+
+    /// A download the app closes halfway (a player seeking): its buffers are
+    /// freed at once and the sender is reset, whether data was left unread
+    /// or arrives after the close.
+    #[test]
+    fn download_closed_halfway_is_reset_and_freed() {
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let chunk = [5u8; 16 << 10];
+        for unread in [false, true] {
+            let (client, server) = connection(&mut a, &mut b, b_ip, 443 + u16::from(unread), &mut now);
+            for _ in 0..20 {
+                let _ = b.send(server, &chunk);
+                exchange(&mut a, &mut b, &mut now, 20);
+                if !unread {
+                    drain(&mut a, client);
+                }
+            }
+            assert!(a.readiness(client).readable || !unread);
+            a.close(client);
+            for _ in 0..10 {
+                let _ = b.send(server, &chunk);
+                exchange(&mut a, &mut b, &mut now, 20);
+            }
+            assert_eq!(a.buffer_usage(), 0, "unread {unread}: freed within 200 ms");
+            assert_eq!(a.tcp_stats(), TcpStats::default());
+            assert!(b.readiness(server).hup, "unread {unread}: the sender was reset");
+            b.close(server);
+            exchange(&mut a, &mut b, &mut now, 100);
+        }
+    }
+
+    /// Closing straight after sending still delivers it all, then EOF.
+    #[test]
+    fn close_after_sending_delivers_everything() {
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let (client, server) = connection(&mut a, &mut b, b_ip, 80, &mut now);
+        let data = [9u8; 20_000];
+        assert_eq!(a.send(client, &data).unwrap(), data.len());
+        a.close(client);
+        let (mut got, mut eof) = (0, false);
+        let mut buf = [0u8; 4096];
+        for _ in 0..50 {
+            exchange(&mut a, &mut b, &mut now, 20);
+            loop {
+                match b.recv(server, &mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(k) => {
+                        got += k;
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+                break;
+            }
+        }
+        assert_eq!((got, eof), (data.len(), true));
+        b.close(server);
+        exchange(&mut a, &mut b, &mut now, 200);
+        assert_eq!((a.buffer_usage(), b.buffer_usage()), (0, 0));
+    }
+
+    /// An app that only stops sending keeps its socket, however long the
+    /// answer takes.
+    #[test]
+    fn half_closed_socket_keeps_waiting() {
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let (client, server) = connection(&mut a, &mut b, b_ip, 80, &mut now);
+        a.send(client, b"request").unwrap();
+        a.shutdown_write(client).unwrap();
+        exchange(&mut a, &mut b, &mut now, 2 * CLOSE_MAX.as_millis() as u64);
+        b.send(server, b"answer").unwrap();
+        exchange(&mut a, &mut b, &mut now, 200);
+        let mut buf = [0u8; 16];
+        assert_eq!(a.recv(client, &mut buf).unwrap(), 6);
+    }
+
+    /// A closed socket whose peer never finishes the goodbye is reset by the
+    /// clock, and asks to be polled for it.
+    #[test]
+    fn closed_sockets_are_given_up_on() {
+        // The peer acknowledges our FIN, then says nothing more.
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let (client, server) = connection(&mut a, &mut b, b_ip, 80, &mut now);
+        let closed_at = now;
+        a.close(client);
+        exchange(&mut a, &mut b, &mut now, 200);
+        assert!(a.buffer_usage() > 0, "waiting for the peer's FIN");
+        assert!(a.poll_at(now).is_some_and(|at| at <= closed_at + CLOSE_FIN_WAIT));
+        exchange(&mut a, &mut b, &mut now, CLOSE_FIN_WAIT.as_millis() as u64);
+        assert_eq!(a.buffer_usage(), 0);
+        assert!(b.readiness(server).hup, "the peer was told");
+
+        // The peer is gone: not even our FIN is acknowledged.
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let (client, _server) = connection(&mut a, &mut b, b_ip, 80, &mut now);
+        a.send(client, b"last words").unwrap();
+        let closed_at = now;
+        a.close(client);
+        while now < closed_at + CLOSE_MAX - Duration::from_secs(2) {
+            now = now + Duration::from_millis(500);
+            a.poll(now);
+            a.take_outbound().for_each(drop);
+        }
+        assert!(a.buffer_usage() > 0, "still trying to deliver");
+        while now < closed_at + CLOSE_MAX + RESET_GRACE + Duration::from_secs(1) {
+            now = now + Duration::from_millis(500);
+            a.poll(now);
+            a.take_outbound().for_each(drop);
+        }
+        assert_eq!(a.buffer_usage(), 0, "given up on after CLOSE_MAX");
+        assert_eq!(a.poll_at(now), None, "nothing left to wait for");
+    }
+
+    /// A reset waits for room in the tunnel's queue, for RESET_GRACE at most.
+    #[test]
+    fn reset_waits_for_room_to_leave() {
+        for drained in [true, false] {
+            let (mut a, mut b, b_ip, mut now) = two_stacks();
+            let (client, server) = connection(&mut a, &mut b, b_ip, 80, &mut now);
+            b.send(server, b"unread").unwrap();
+            exchange(&mut a, &mut b, &mut now, 100);
+            // The engine isn't draining the queue (busy, or paused).
+            while !a.dev.outbound_full() {
+                a.dev.outbound.push_back(Vec::new());
+            }
+            a.close(client);
+            for _ in 0..100 {
+                now = now + Duration::from_millis(10);
+                a.poll(now);
+            }
+            assert_eq!(a.tcp_stats().closing, 1, "kept while its reset can't leave");
+            if drained {
+                a.dev.outbound.clear();
+                now = now + Duration::from_millis(10);
+                a.poll(now);
+                let out: Vec<_> = a.take_outbound().collect();
+                assert_eq!(out.len(), 1, "the reset");
+                out.into_iter().for_each(|p| b.inject(p));
+                b.poll(now);
+                assert!(b.readiness(server).hup);
+                a.poll(now);
+            } else {
+                for _ in 0..150 {
+                    now = now + Duration::from_millis(10);
+                    a.poll(now);
+                }
+            }
+            assert_eq!(a.buffer_usage(), 0, "drained {drained}");
+        }
+    }
+
+    /// Closed sockets with nothing left to send give way to a new
+    /// connection's full buffers (the Switch's limits).
+    #[cfg(any(target_os = "horizon", feature = "switch-limits"))]
+    #[test]
+    fn idle_closing_sockets_give_way_to_full_buffers() {
+        let (mut a, mut b, b_ip, mut now) = two_stacks();
+        let conns: Vec<_> = (0..4).map(|i| connection(&mut a, &mut b, b_ip, 80 + i, &mut now)).collect();
+        // Closed, but their FINs not yet sent: nothing else to deliver.
+        for &(client, _) in &conns {
+            a.close(client);
+        }
+        let id = a.tcp_connect(SocketAddr::new(b_ip, 99)).unwrap();
+        assert_eq!(a.tcp(id).unwrap().recv_capacity(), TCP_RX);
+        assert!(a.tcp_stats().closing < 4);
     }
 
     /// With the budget used up by closing sockets, a new connection still
