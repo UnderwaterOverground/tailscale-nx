@@ -107,6 +107,16 @@ namespace ams::bsd_mitm {
         constexpr sm::ServiceName BsdUName = sm::ServiceName::Encode("bsd:u");
         constexpr sm::ServiceName BsdSName = sm::ServiceName::Encode("bsd:s");
         constexpr u64 SysFtpdProgramId = 0x420000000000000E;
+        // ftpsrv's sysmodule ("sys-ftp", github.com/ITotalJustice/ftpsrv).
+        // Served with sys-ftpd under mitm=homebrew,sys-ftpd, but on the bsd:u
+        // server's threads: by default it polls with no timeout, which would
+        // hold one of bsd:s's own threads for good.
+        constexpr u64 FtpsrvProgramId = 0x420000000000011B;
+        constexpr u64 FtpProgramIds[] = {SysFtpdProgramId, FtpsrvProgramId};
+
+        bool IsFtpSysmodule(u64 program_id) { return program_id == SysFtpdProgramId || program_id == FtpsrvProgramId; }
+
+        const char *FtpName(u64 program_id) { return program_id == FtpsrvProgramId ? "ftpsrv" : "sys-ftpd"; }
         // mitm_titles (forwarders), served like homebrew. Filled by Start()
         // before the MITM is registered and only read after, so the server
         // threads need no lock.
@@ -183,10 +193,11 @@ namespace ams::bsd_mitm {
         }
 
         // Homebrew, forwarders and mitm_titles, for bsd:u, bsd:s and ssl.
-        // Never sys-ftpd, even if listed: mitm=homebrew,sys-ftpd alone serves
-        // it (it must be restarted, and Stop counts it apart).
+        // Never sys-ftpd or ftpsrv, even if listed: mitm=homebrew,sys-ftpd
+        // alone serves them (they must be restarted, and Stop counts them
+        // apart).
         bool IsServedHomebrew(const sm::MitmProcessInfo &c) {
-            if (g_scope != Scope::Homebrew || c.program_id.value == SysFtpdProgramId) return false;
+            if (g_scope != Scope::Homebrew || IsFtpSysmodule(c.program_id.value)) return false;
             if (c.override_status.IsHbl() || IsListedTitle(c.program_id.value)) return true;
             // Asking pm can take a moment, so only for possible forwarders.
             return !IsNintendoId(c.program_id.value) && IsRunningApplication(c);
@@ -522,7 +533,7 @@ namespace ams::bsd_mitm {
             BsdMitmService(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c, bool bsd_s)
                 : MitmServiceImplBase(std::move(s), c), m_bsd_s(bsd_s), m_log_pending(bsd_s && c.program_id.value != SysFtpdProgramId) {
                 g_live_sessions++;
-                if (m_client_info.program_id.value == SysFtpdProgramId) g_live_sys_ftpd_sessions++;
+                if (IsFtpSysmodule(m_client_info.program_id.value)) g_live_sys_ftpd_sessions++;
                 auto st = std::make_shared<ClientState>();
                 st->pid = m_client_info.process_id.value;
                 st->forward = m_forward_service;
@@ -543,13 +554,13 @@ namespace ams::bsd_mitm {
             ~BsdMitmService() {
                 FlushRepeats();
                 m_state.reset();  // its sockets close while the session still counts
-                if (m_client_info.program_id.value == SysFtpdProgramId) g_live_sys_ftpd_sessions--;
+                if (IsFtpSysmodule(m_client_info.program_id.value)) g_live_sys_ftpd_sessions--;
                 g_live_sessions--;
             }
 
             static bool ShouldMitm(const sm::MitmProcessInfo &c) {
                 // sys-ftpd builds whose libnx prefers bsd:u come through here.
-                if (c.program_id.value == SysFtpdProgramId) return AnswerQuery(g_sys_ftpd);
+                if (IsFtpSysmodule(c.program_id.value)) return AnswerQuery(g_sys_ftpd);
                 return AnswerQuery(IsServedHomebrew(c));
             }
 
@@ -1142,6 +1153,7 @@ namespace ams::bsd_mitm {
                 // (Start and StartSystemMitm checked the real services').
                 rc = sf::hipc::ResultOutOfSessionMemory();
                 if (fsrv->pointer_buffer_size <= PointerBufferSize) {
+                    // ftpsrv blocks in poll, so it goes to homebrew's threads.
                     auto *manager = program == SysFtpdProgramId ? sys_ftpd : homebrew;
                     auto obj = sf::CreateSharedObjectEmplaced<IBsdMitm, BsdMitmService>(decltype(fsrv)(fsrv), client_info, bsd_s);
                     rc = manager->RegisterMitmSession(handle, sf::cmif::ServiceObjectHolder(std::move(obj)), std::move(fsrv));
@@ -1180,7 +1192,7 @@ namespace ams::bsd_mitm {
             public:
                 using BsdMitmService::BsdMitmService;
                 static bool ShouldMitm(const sm::MitmProcessInfo &c) {
-                    if (c.program_id.value == SysFtpdProgramId) return AnswerQuery(g_sys_ftpd);
+                    if (IsFtpSysmodule(c.program_id.value)) return AnswerQuery(g_sys_ftpd);
                     return AnswerQuery(g_bsd_s_homebrew && IsServedHomebrew(c));
                 }
         };
@@ -1365,30 +1377,37 @@ namespace ams::bsd_mitm {
         }
         #pragma GCC diagnostic pop
 
-        // sys-ftpd opened its sockets at boot, before the MITM existed;
-        // restart it so its new sessions come through us.
-        void RestartSysFtpd() {
+        // sys-ftpd and ftpsrv opened their sockets at boot, before the MITM
+        // existed; restart whichever is running so its new sessions come
+        // through us.
+        void RestartFtpSysmodules() {
             if (R_FAILED(pmshellInitialize())) {
-                Log("bsd mitm: no pm:shell; restart sys-ftpd to reach it over the tailnet");
+                Log("bsd mitm: no pm:shell; restart sys-ftpd or ftpsrv to reach it over the tailnet");
                 return;
             }
-            u64 pid = 0;
-            if (R_FAILED(pmshellGetProcessId(std::addressof(pid), SysFtpdProgramId)) || pid == 0) {
-                Log("bsd mitm: sys-ftpd not running; it will use the MITM when started");
-            } else if (const Result rc = pmshellTerminateProgram(SysFtpdProgramId); R_FAILED(rc)) {
-                Log("bsd mitm: could not stop sys-ftpd (0x%x); restart it to reach it over the tailnet", rc.GetValue());
-            } else {
-                const NcmProgramLocation loc = {.program_id = SysFtpdProgramId, .storageID = NcmStorageId_None};
-                for (int i = 0; i < 20; i++) {  // pm refuses while the old process is still going away
-                    os::SleepThread(TimeSpan::FromMilliSeconds(100));
-                    if (R_SUCCEEDED(pmshellLaunchProgram(0, std::addressof(loc), std::addressof(pid)))) {
-                        Log("bsd mitm: sys-ftpd restarted (pid %lu) to serve it on the tailnet", pid);
-                        pmshellExit();
-                        return;
-                    }
+            bool any = false;
+            for (const u64 program : FtpProgramIds) {
+                const char *name = FtpName(program);
+                u64 pid = 0;
+                if (R_FAILED(pmshellGetProcessId(std::addressof(pid), program)) || pid == 0) continue;
+                any = true;
+                if (const Result rc = pmshellTerminateProgram(program); R_FAILED(rc)) {
+                    Log("bsd mitm: could not stop %s (0x%x); restart it to reach it over the tailnet", name, rc.GetValue());
+                    continue;
                 }
-                Log("bsd mitm: sys-ftpd stopped but did not start again; toggle it in the overlay");
+                const NcmProgramLocation loc = {.program_id = program, .storageID = NcmStorageId_None};
+                bool started = false;
+                for (int i = 0; i < 20 && !started; i++) {  // pm refuses while the old process is still going away
+                    os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                    started = R_SUCCEEDED(pmshellLaunchProgram(0, std::addressof(loc), std::addressof(pid)));
+                }
+                if (started) {
+                    Log("bsd mitm: %s restarted (pid %lu) to serve it on the tailnet", name, pid);
+                } else {
+                    Log("bsd mitm: %s stopped but did not start again; toggle it in the overlay", name);
+                }
             }
+            if (!any) Log("bsd mitm: neither sys-ftpd nor ftpsrv is running; either will use the MITM when started");
             pmshellExit();
         }
 
@@ -1488,22 +1507,23 @@ namespace ams::bsd_mitm {
         }
         if (!bsd_s) Log("bsd mitm: bsd:s left alone (mitm_bsd_s=off in config.ini); homebrew that uses it can't reach the tailnet");
         if ((bsd_s || sys_ftpd) && StartSystemMitm(priority, bsd_s, sys_ftpd)) {
-            Log("bsd mitm: bsd:s active for %s", bsd_s && sys_ftpd ? "homebrew and sys-ftpd" : bsd_s ? "homebrew" : "sys-ftpd");
-            if (sys_ftpd) RestartSysFtpd();
+            Log("bsd mitm: bsd:s active for %s", bsd_s && sys_ftpd ? "homebrew, sys-ftpd and ftpsrv" : bsd_s ? "homebrew" : "sys-ftpd and ftpsrv");
+            if (sys_ftpd) RestartFtpSysmodules();
         }
         return true;
     }
 
     namespace {
 
-        // sys-ftpd's sockets go through us and die with this process: once
-        // bsd:s is uninstalled, restart it so it reconnects directly and FTP
-        // keeps working. No logging: this also runs from the crash handler,
-        // which may hold the log lock.
-        void RestartSysFtpdDirect() {
+        // sys-ftpd's and ftpsrv's sockets go through us and die with this
+        // process: once bsd:s is uninstalled, restart them so they reconnect
+        // directly and FTP keeps working. No logging: this also runs from
+        // the crash handler, which may hold the log lock.
+        void RestartFtpSysmodulesDirect() {
             if (R_FAILED(pmshellInitialize())) return;
-            if (R_SUCCEEDED(pmshellTerminateProgram(SysFtpdProgramId))) {
-                const NcmProgramLocation loc = {.program_id = SysFtpdProgramId, .storageID = NcmStorageId_None};
+            for (const u64 program : FtpProgramIds) {
+                if (R_FAILED(pmshellTerminateProgram(program))) continue;  // not running
+                const NcmProgramLocation loc = {.program_id = program, .storageID = NcmStorageId_None};
                 u64 pid = 0;
                 for (int i = 0; i < 20 && R_FAILED(pmshellLaunchProgram(0, std::addressof(loc), std::addressof(pid))); i++) {
                     svcSleepThread(100'000'000);
@@ -1526,7 +1546,7 @@ namespace ams::bsd_mitm {
         if (g_installed_s) {
             g_installed_s = false;
             static_cast<void>(sm::mitm::UninstallMitm(BsdSName));
-            if (g_sys_ftpd) RestartSysFtpdDirect();
+            if (g_sys_ftpd) RestartFtpSysmodulesDirect();
         }
     }
 
@@ -1594,11 +1614,11 @@ namespace ams::bsd_mitm {
             }
             g_installed_s = false;
             if (g_sys_ftpd) {
-                Log("bsd mitm: restarting sys-ftpd so it no longer goes through us");
-                RestartSysFtpdDirect();
+                Log("bsd mitm: restarting sys-ftpd and ftpsrv so they no longer go through us");
+                RestartFtpSysmodulesDirect();
             }
         }
-        // Left: sys-ftpd's sessions, closing as its old process goes away.
+        // Left: sys-ftpd's and ftpsrv's sessions, closing as their old processes go away.
         for (int i = 0; i < 300 && g_live_sessions.load() != 0; i++) os::SleepThread(TimeSpan::FromMilliSeconds(10));
         if (const s32 n = g_live_sessions.load(); n != 0) {
             Log("bsd mitm: %d session(s) still open after uninstalling", n);

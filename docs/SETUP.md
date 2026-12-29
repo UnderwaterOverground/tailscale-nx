@@ -132,7 +132,7 @@ Until either happens, the Switch can't reach the tailnet.
   - Close homebrew apps first. Stop is refused while one has sockets through
     tailscale-nx, because closing them would break the app. It's also
     refused for a moment around sleep and wake.
-  - With `mitm=homebrew,sys-ftpd`, stopping restarts sys-ftpd, which drops
+  - With `mitm=homebrew,sys-ftpd`, stopping restarts sys-ftpd or ftpsrv, which drops
     any FTP connection.
   - Start works whether or not the boot setting is on, but not while
     `config/tailscale-nx/disabled` exists.
@@ -203,7 +203,7 @@ All settings are optional. They take effect after a restart.
 | `taildrop` | `on` | `off` stops receiving files with [Taildrop](#taildrop) |
 | `accept_routes` | `on` | `off` ignores your tailnet's [subnet routes](#subnet-routes) |
 | `update_check` | `on` | `off` stops checking GitHub for a newer release at boot (as does the overlay switch) |
-| `mitm` | `homebrew` | Which programs can reach the tailnet: `homebrew`, `off`, or `homebrew,sys-ftpd` (see below) |
+| `mitm` | `homebrew` | Which programs can reach the tailnet: `homebrew`, `off`, or `homebrew,sys-ftpd` to add sys-ftpd or ftpsrv (see below) |
 | `mitm_titles` | none | Title IDs of home-screen forwarders that aren't found automatically, up to 16 (see below) |
 | `mitm_bsd_s` | `on` | `off` stops serving homebrew that uses the system's socket service rather than the usual one, as sphaira and SwitchWave do; those apps then can't reach the tailnet. Try it only if system features misbehave with tailscale-nx on. |
 | `mitm_tls` | `on` | `off` stops passing homebrew's secure (HTTPS) connections through tailscale-nx. HTTPS to tailnet devices then fails, but everything else keeps working. Try it if an app's HTTPS stops working with tailscale-nx on. |
@@ -232,12 +232,14 @@ with their IDs; when a forwarder uses the tailnet, the log shows its ID
 changing it. The log shows which IDs were accepted. `mitm=off` turns all of
 this off.
 
-### FTP over the tailnet (sys-ftpd)
+### FTP over the tailnet (sys-ftpd, ftpsrv)
 
 With `mitm=homebrew,sys-ftpd`, the sys-ftpd sysmodule is also reachable on
 the Switch's tailnet address or name, e.g. `ftp://nintendo-switch:5000`.
-This costs about 50 KB more memory, and tailscale-nx restarts sys-ftpd once
-at boot to take it over. FTP on the local network keeps working as before.
+The same setting covers ftpsrv's sysmodule (sys-ftp), on whatever port its
+own config sets. This costs about 50 KB more memory, and tailscale-nx
+restarts the FTP sysmodule once at boot to take it over. FTP on the local
+network keeps working as before.
 
 sys-ftpd itself has two limits, with or without tailscale-nx:
 - **Speed:** about 11–14 Mbit/s on the local network and 5–7 Mbit/s over
@@ -248,7 +250,7 @@ sys-ftpd itself has two limits, with or without tailscale-nx:
 For big transfers, the ftpd homebrew app is much faster. It reaches the
 tailnet with the default `mitm=homebrew`.
 
-Serving sys-ftpd also uses extra system sessions, which every sysmodule
+Serving an FTP sysmodule also uses extra system sessions, which every sysmodule
 shares. On consoles running many sysmodules, other homebrew (such as
 Moonlight) may be unable to connect while it's on. If that happens, go back
 to `mitm=homebrew`.

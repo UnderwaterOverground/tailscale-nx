@@ -1230,14 +1230,15 @@ namespace ams {
         });
         if (!StartPowerHandling(*rt)) return;
         g_runtime = rt.get();
-        // mitm=homebrew (default), off, or homebrew,sys-ftpd. Homebrew
+        // mitm=homebrew (default), off, or homebrew,sys-ftpd (which also
+        // serves ftpsrv; homebrew,ftpsrv says the same). Homebrew
         // includes forwarders (non-01 IDs); mitm_titles adds others.
         // mitm_tls=off leaves their ssl sessions alone (TLS to tunnel
         // addresses then fails), as a fallback if it breaks an app's HTTPS.
         // mitm_bsd_s=off leaves homebrew's bsd:s sessions alone (apps that
         // open it then bypass the tailnet).
         const bool mitm = bsd_mitm::Start(*rt, std::strcmp(cfg.mitm, "off") == 0 ? bsd_mitm::Scope::Off : bsd_mitm::Scope::Homebrew,
-                                          std::strstr(cfg.mitm, "sys-ftpd") != nullptr, cfg.mitm_titles,
+                                          std::strstr(cfg.mitm, "sys-ftpd") != nullptr || std::strstr(cfg.mitm, "ftpsrv") != nullptr, cfg.mitm_titles,
                                           std::strcmp(cfg.mitm_tls, "off") != 0, std::strcmp(cfg.mitm_bsd_s, "off") != 0);
 
         // Status for the overlay (and the user's pause switch, applied before
