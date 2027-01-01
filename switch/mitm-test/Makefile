@@ -45,7 +45,7 @@ INCLUDES	:=	include ../../native/interpose
 #ROMFS	:=	romfs
 APP_TITLE	:=	tailscale-nx MITM test
 APP_AUTHOR	:=	UnderwaterOverground
-APP_VERSION	:=	1.6.0
+APP_VERSION	:=	1.6.1
 
 #---------------------------------------------------------------------------------
 # options for code generation
