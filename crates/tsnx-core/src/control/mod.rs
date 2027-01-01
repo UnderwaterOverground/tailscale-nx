@@ -12,6 +12,13 @@ use alloc::vec::Vec;
 /// client whose behaviour we follow). Also the ts2021 Noise protocol version.
 pub const CAPABILITY_VERSION: u16 = 130;
 
+/// The Go client release with CAPABILITY_VERSION (1.90.x has 130): the
+/// version we report, with ours after it. The admin console reads the part
+/// before the dash as a Tailscale version: ours alone ("1.6.0") was taken
+/// for a 2021 client, flagged as outdated and vulnerable, and refused
+/// settings such as a changed IP address ("device is too old").
+pub const TAILSCALE_VERSION: &str = "1.90.9";
+
 /// HTTP/1.1 request for the control server's Noise public key.
 pub fn key_request(host: &str) -> Vec<u8> {
     format!("GET /key?v={CAPABILITY_VERSION} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: tailscale-nx\r\nConnection: close\r\n\r\n")

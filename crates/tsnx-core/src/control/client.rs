@@ -572,7 +572,8 @@ impl ControlClient {
             None => String::new(),
         };
         format!(
-            r#"{{"IPNVersion":"{}-tsnx","Hostname":{},"OS":"linux","OSVersion":"Horizon","DeviceModel":"Nintendo Switch","GoArch":"arm64"{services}{net_info}}}"#,
+            r#"{{"IPNVersion":"{}-tsnx{}","Hostname":{},"OS":"linux","OSVersion":"Horizon","DeviceModel":"Nintendo Switch","GoArch":"arm64"{services}{net_info}}}"#,
+            super::TAILSCALE_VERSION,
             crate::VERSION,
             json_string(&self.cfg.hostname)
         )
