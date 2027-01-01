@@ -695,8 +695,9 @@ pub unsafe extern "C" fn tsnx_engine_set_accept_routes(e: *mut TsnxEngine, on: b
     (*e).engine.set_accept_routes(on);
 }
 
-/// Copies up to `cap` subnet routes in use into `out`; returns how many
-/// there are in all.
+/// Copies up to `cap` routes for the MITM (subnet routes in use, then peers'
+/// addresses outside Tailscale's ranges) into `out`; returns how many there
+/// are in all.
 #[no_mangle]
 pub unsafe extern "C" fn tsnx_engine_routes(e: *mut TsnxEngine, out: *mut TsnxPrefix, cap: usize) -> usize {
     let routes = (*e).engine.routes();

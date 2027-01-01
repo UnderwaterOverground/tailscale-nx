@@ -1178,13 +1178,14 @@ namespace ams {
                 hosts_dirty_since = armTicksToNs(armGetSystemTick());
             }
             if (ev->kind == TSNX_EVENT_PEERS) {
-                // Subnet routes for the MITM (64 * 18 bytes: static, not stack).
+                // Subnet routes and peers outside 100.64.0.0/10 for the MITM
+                // (64 * 18 bytes: static, not stack).
                 static TsnxPrefix routes[::tsnx::VSock::MaxRoutes];
                 const size_t n = tsnx_engine_routes(static_cast<TsnxEngine *>(ctx), routes, ::tsnx::VSock::MaxRoutes);
                 static size_t logged = SIZE_MAX;
                 if (n != logged) {
                     logged = n;
-                    Log("subnet routes in use: %zu%s", n, n > ::tsnx::VSock::MaxRoutes ? " (only the first 64 are used)" : "");
+                    Log("routes in use: %zu (subnet routes, and peers' addresses outside 100.64.0.0/10)%s", n, n > ::tsnx::VSock::MaxRoutes ? " (only the first 64 are used)" : "");
                 }
                 ::tsnx::VSock::SetRoutes(routes, std::min(n, ::tsnx::VSock::MaxRoutes));
             }

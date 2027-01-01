@@ -81,6 +81,15 @@ pub struct EngineConfig {
     pub disco_private: [u8; 32],
 }
 
+/// In the ranges Tailscale's control server assigns from: 100.64.0.0/10,
+/// fd7a:115c:a1e0::/48 (the MITM knows these without being told).
+fn in_tailscale_range(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(v4) => u32::from(v4) & 0xffc0_0000 == 0x6440_0000,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
 struct Peer {
     name: String,
     key: NodePublicKey,
@@ -311,16 +320,25 @@ impl Engine {
         }
     }
 
-    /// Subnet routes in use (see [`Self::set_accept_routes`]) as (network,
-    /// prefix length), each once.
+    /// What the MITM sends over the tailnet besides Tailscale's own ranges
+    /// (100.64.0.0/10 and fd7a:115c:a1e0::/48), as (network, prefix
+    /// length), each once: subnet routes in use (see
+    /// [`Self::set_accept_routes`]), then peers' addresses outside those
+    /// ranges. Headscale can hand out others (its `prefixes`, e.g.
+    /// 172.16.0.0/12), and apps' connections to those went to the real
+    /// network instead.
     pub fn routes(&self) -> Vec<(IpAddr, u8)> {
         let mut out = Vec::new();
-        if self.accept_routes {
-            for r in self.peers.values().flat_map(|p| p.routes.iter()) {
-                if !out.contains(&(r.addr, r.len)) {
-                    out.push((r.addr, r.len));
-                }
+        let mut add = |r: &Prefix| {
+            if !out.contains(&(r.addr, r.len)) {
+                out.push((r.addr, r.len));
             }
+        };
+        if self.accept_routes {
+            self.peers.values().flat_map(|p| p.routes.iter()).for_each(&mut add);
+        }
+        for p in self.peers.values() {
+            p.prefixes.iter().filter(|a| !p.routes.contains(a) && !in_tailscale_range(a.addr)).for_each(&mut add);
         }
         out
     }
@@ -1171,6 +1189,23 @@ mod tests {
             tagged: false,
         };
         e.peers.insert(id, peer);
+    }
+
+    #[test]
+    fn routes_include_peer_addresses_outside_tailscales_ranges() {
+        let mut e = engine(Instant::from_nanos(1_000_000_000));
+        let pre = |s: &str| netmap::parse_prefix(s).unwrap();
+        let ip = |s: &str| s.parse().unwrap();
+        // Tailscale's ranges: known to the MITM already.
+        add_peer(&mut e, 1, "pc.example.ts.net.", None, magic::PathState::default());
+        e.peers.get_mut(&1).unwrap().prefixes.extend([pre("100.64.0.2/32"), pre("fd7a:115c:a1e0::2/128")]);
+        // Headscale with `prefixes: v4: 172.16.0.0/12`, and a subnet router.
+        add_peer(&mut e, 2, "desktop.example.com.", None, magic::PathState::default());
+        e.peers.get_mut(&2).unwrap().prefixes.extend([pre("172.16.0.7/32"), pre("fd00:1::7/128")]);
+        e.peers.get_mut(&2).unwrap().routes.push(pre("192.168.50.0/24"));
+        assert_eq!(e.routes(), [(ip("172.16.0.7"), 32), (ip("fd00:1::7"), 128)]);
+        e.set_accept_routes(true);
+        assert_eq!(e.routes(), [(ip("192.168.50.0"), 24), (ip("172.16.0.7"), 32), (ip("fd00:1::7"), 128)]);
     }
 
     #[test]
