@@ -131,6 +131,58 @@ static int tcp_connect_pending(void) {
     return 1;
 }
 
+// Apps that finish a non-blocking connect by calling connect again (ftpsrv's
+// active-mode data connections): EALREADY while the handshake is out, then
+// EISCONN; a refused one reports ECONNREFUSED, as on Linux.
+static int tcp_connect_again(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "socket");
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&peer, sizeof peer);
+    CHECK(rc == 0 || errno == EINPROGRESS, "connect returns EINPROGRESS");
+    int done = rc == 0;
+    for (int i = 0; i < 1000 && !done; i++) {
+        errno = 0;
+        rc = connect(fd, (struct sockaddr *)&peer, sizeof peer);
+        if (rc == 0 || errno == EISCONN) {
+            done = 1;
+        } else {
+            CHECK(errno == EALREADY, "connect again while pending: EALREADY");
+            usleep(10000);
+        }
+    }
+    CHECK(done, "connect again once connected: EISCONN");
+    CHECK(send(fd, "again", 5, 0) == 5, "send");
+    char buf[8];
+    size_t got = 0;
+    while (got < 5) {
+        CHECK(wait_fd(fd, POLLIN, 5000) & POLLIN, "poll POLLIN");
+        ssize_t n = recv(fd, buf + got, sizeof buf - got, 0);
+        CHECK(n > 0, "recv");
+        got += (size_t)n;
+    }
+    CHECK(memcmp(buf, "again", 5) == 0, "echo content");
+    close(fd);
+
+    struct sockaddr_in closed = peer;
+    closed.sin_port = htons(1);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "socket");
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    rc = connect(fd, (struct sockaddr *)&closed, sizeof closed);
+    CHECK(rc < 0 && errno == EINPROGRESS, "connect to a closed port returns EINPROGRESS");
+    int refused = 0;
+    for (int i = 0; i < 1000 && !refused; i++) {
+        errno = 0;
+        rc = connect(fd, (struct sockaddr *)&closed, sizeof closed);
+        CHECK(rc < 0 && (errno == EALREADY || errno == ECONNREFUSED), "connect again to a closed port: EALREADY, then ECONNREFUSED");
+        if (errno == ECONNREFUSED) refused = 1; else usleep(10000);
+    }
+    CHECK(refused, "connect again reports the refusal");
+    close(fd);
+    return 1;
+}
+
 // Sends `msg` until an echo arrives (UDP may drop the first while paths form).
 static int udp_roundtrip(int fd, int connected, const char *msg) {
     char buf[64];
@@ -374,6 +426,7 @@ int main(int argc, char **argv) {
     report("tcp blocking + addresses", tcp_blocking());
     report("tcp non-blocking + poll", tcp_nonblocking());
     report("tcp connect pending: SO_ERROR and getpeername", tcp_connect_pending());
+    report("tcp connect again until connected", tcp_connect_again());
     report("tcp select + read/write", tcp_select());
     report("dual listener: poll sees real connections", dual_listener_real_side());
     report("tailnet listener on an ephemeral port", tailnet_ephemeral_listener());

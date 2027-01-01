@@ -34,7 +34,7 @@ struct Result {
     static Result Ok(int64_t r) { return {r, 0}; }
 };
 
-enum class Err { Again, InProgress, ConnRefused, ConnReset, NotConn, BadF, Inval, AddrInUse, IsConn, TimedOut, Pipe, AfNoSupport, NoBufs };
+enum class Err { Again, InProgress, ConnRefused, ConnReset, NotConn, BadF, Inval, AddrInUse, IsConn, TimedOut, Pipe, AfNoSupport, NoBufs, Already };
 
 // The real socket API (libc on hosts, forwarded bsd:u requests on Horizon).
 class Backend {

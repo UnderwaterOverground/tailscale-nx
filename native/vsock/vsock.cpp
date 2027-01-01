@@ -300,7 +300,22 @@ Result VSock::Connect(int fd, const sockaddr *addr, socklen_t len) {
         Put(fd, v);
         return Result::Ok(0);
     }
-    if (v.tcp) return Fail(v.connecting ? Err::InProgress : Err::IsConn);
+    if (v.tcp) {
+        // Apps that finish a non-blocking connect by calling connect again
+        // (ftpsrv's active-mode data connections) get what Linux gives:
+        // EALREADY while the handshake is out, then EISCONN or the refusal.
+        // Answering from the flag alone said "in progress" even once
+        // connected, so such an app waited for good.
+        switch (CheckConnect(fd, v)) {
+            case ConnectState::Pending: return Fail(Err::Already);
+            case ConnectState::Refused:
+                v.connecting = false;
+                Put(fd, v);
+                return Fail(Err::ConnRefused);
+            case ConnectState::Done: break;
+        }
+        return Fail(v.connected_virtual ? Err::IsConn : Err::ConnRefused);
+    }
     // From the port the app bound, if it did: some servers (NFS with
     // `secure`) only take clients from ports below 1024.
     const uint16_t from = v.port;

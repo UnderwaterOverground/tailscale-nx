@@ -106,6 +106,7 @@ public:
             case tsnx::Err::Pipe: return EPIPE;
             case tsnx::Err::AfNoSupport: return EAFNOSUPPORT;
             case tsnx::Err::NoBufs: return ENOBUFS;
+            case tsnx::Err::Already: return EALREADY;
         }
         return EINVAL;
     }
